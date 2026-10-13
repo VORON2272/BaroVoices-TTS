@@ -1300,14 +1300,125 @@ public static class TTSModMenu
     {
         try
         {
-            string p1 = Path.Combine("LocalMods", "BaroVoices TTS", relativePath);
-            if (File.Exists(p1) || Directory.Exists(p1)) return p1;
+            if (File.Exists(relativePath) || Directory.Exists(relativePath))
+                return relativePath;
 
+            // 1. Direct check: Steam Workshop installed path in AppData for Windows (Mod ID: 3743418569)
+            try
+            {
+                string appDataWorkshop = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed", "3743418569", relativePath);
+                if (File.Exists(appDataWorkshop) || Directory.Exists(appDataWorkshop))
+                    return appDataWorkshop;
+            }
+            catch { }
+
+            // 2. Direct check: LocalMods
+            string pLocal = Path.Combine("LocalMods", "BaroVoices TTS", relativePath);
+            if (File.Exists(pLocal) || Directory.Exists(pLocal)) return pLocal;
+
+            // 3. Query Barotrauma's ContentPackageManager for loaded packages
+            try
+            {
+                if (ContentPackageManager.LocalPackages != null)
+                {
+                    foreach (var pkg in ContentPackageManager.LocalPackages)
+                    {
+                        if (pkg != null && !string.IsNullOrEmpty(pkg.Dir))
+                        {
+                            if (pkg.Name.Equals("BaroVoices TTS", StringComparison.OrdinalIgnoreCase) ||
+                                (pkg.UgcId.HasValue && pkg.UgcId.Value.StringRepresentation == "3743418569") ||
+                                pkg.Dir.IndexOf("3743418569", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                pkg.Dir.IndexOf("BaroVoices", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                string candidate = Path.Combine(pkg.Dir, relativePath);
+                                if (File.Exists(candidate) || Directory.Exists(candidate))
+                                    return candidate;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (ContentPackageManager.AllPackages != null)
+                {
+                    foreach (var pkg in ContentPackageManager.AllPackages)
+                    {
+                        if (pkg != null && !string.IsNullOrEmpty(pkg.Dir))
+                        {
+                            if (pkg.Name.Equals("BaroVoices TTS", StringComparison.OrdinalIgnoreCase) ||
+                                (pkg.UgcId.HasValue && pkg.UgcId.Value.StringRepresentation == "3743418569") ||
+                                pkg.Dir.IndexOf("3743418569", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                pkg.Dir.IndexOf("BaroVoices", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                string candidate = Path.Combine(pkg.Dir, relativePath);
+                                if (File.Exists(candidate) || Directory.Exists(candidate))
+                                    return candidate;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 4. Check WorkshopMods and standard Barotrauma root locations (v1.2.2 scanner)
+            List<string> rootDirs = new List<string>
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed"),
+                "WorkshopMods/Installed",
+                "WorkshopMods",
+                "LocalMods",
+                "../workshop/content/602960",
+                "../../workshop/content/602960"
+            };
+
+            try
+            {
+                string homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(homeDir))
+                {
+                    rootDirs.Add(Path.Combine(homeDir, ".local", "share", "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed"));
+                    rootDirs.Add(Path.Combine(homeDir, "Library", "Application Support", "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed"));
+                }
+            }
+            catch { }
+
+            foreach (var root in rootDirs)
+            {
+                if (Directory.Exists(root))
+                {
+                    string targetId = Path.Combine(root, "3743418569", relativePath);
+                    if (File.Exists(targetId) || Directory.Exists(targetId)) return targetId;
+
+                    string targetName = Path.Combine(root, "BaroVoices TTS", relativePath);
+                    if (File.Exists(targetName) || Directory.Exists(targetName)) return targetName;
+
+                    foreach (var dir in Directory.GetDirectories(root))
+                    {
+                        string p = Path.Combine(dir, relativePath);
+                        if (File.Exists(p) || Directory.Exists(p))
+                        {
+                            if (File.Exists(Path.Combine(dir, "start_server.bat")) ||
+                                File.Exists(Path.Combine(dir, "Server", "silero_server.py")) ||
+                                File.Exists(Path.Combine(dir, "filelist.xml")))
+                            {
+                                return p;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Assembly location fallback
             string asmLoc = Path.GetDirectoryName(typeof(TTSModPlugin).Assembly.Location);
             if (!string.IsNullOrEmpty(asmLoc))
             {
-                string p2 = Path.GetFullPath(Path.Combine(asmLoc, "..", "..", relativePath));
-                if (File.Exists(p2) || Directory.Exists(p2)) return p2;
+                string pAsm = Path.GetFullPath(Path.Combine(asmLoc, "..", "..", relativePath));
+                if (File.Exists(pAsm) || Directory.Exists(pAsm)) return pAsm;
             }
         }
         catch { }
@@ -1321,6 +1432,9 @@ public static class TTSModMenu
         {
             int p = (int)Environment.OSVersion.Platform;
             bool isUnix = (p == 4) || (p == 6) || (p == 128);
+            bool isMac = isUnix && (Environment.OSVersion.Platform == PlatformID.MacOSX || Directory.Exists("/Applications"));
+            bool isLinux = isUnix && !isMac;
+
             string scriptName = isUnix ? "start_server.sh" : "start_server.bat";
             string scriptPath = GetModPath(scriptName);
 
@@ -1332,26 +1446,33 @@ public static class TTSModMenu
 
             string fullPath = Path.GetFullPath(scriptPath);
             string langArg = TTSManager.IsRussianLanguage ? "ru" : (TTSManager.IsChineseLanguage ? "zh" : "en");
+            string workDir = Path.GetDirectoryName(fullPath);
 
-            if (isUnix)
+            if (isMac)
+            {
+                try { Process.Start("chmod", $"+x \"{fullPath}\""); } catch { }
+                string appleScript = $"tell application \"Terminal\" to do script \"bash '{fullPath}' {langArg}\"";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "osascript",
+                    Arguments = $"-e \"{appleScript}\"",
+                    UseShellExecute = false
+                });
+            }
+            else if (isLinux)
             {
                 try { Process.Start("chmod", $"+x \"{fullPath}\""); } catch { }
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = "/bin/bash",
                     Arguments = $"-c \"x-terminal-emulator -e \\\"bash '{fullPath}' {langArg}\\\" || gnome-terminal -- bash '{fullPath}' {langArg} || konsole -e bash '{fullPath}' {langArg} || xfce4-terminal -e \\\"bash '{fullPath}' {langArg}\\\" || alacritty -e bash '{fullPath}' {langArg} || kitty bash '{fullPath}' {langArg} || xterm -e bash '{fullPath}' {langArg}\"",
-                    UseShellExecute = false
+                    UseShellExecute = false,
+                    WorkingDirectory = workDir
                 });
             }
             else
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c start \"BaroVoices TTS Server\" \"{fullPath}\" {langArg}",
-                    UseShellExecute = true,
-                    WorkingDirectory = Path.GetDirectoryName(fullPath)
-                });
+                Process.Start("cmd.exe", $"/c start \"\" \"{fullPath}\" {langArg}");
             }
 
             TTSManager.Log("[BaroVoices TTS] StartServer: Launched " + fullPath);
@@ -1474,7 +1595,7 @@ public static class TTSModMenu
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.3 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.4 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
@@ -1508,6 +1629,10 @@ public static class TTSModMenu
                 {
                     leftServerBtn.Text = TTSManager.GetLoc("Запуск...", "正在启动...", "Starting...");
                     TTSManager.CheckServerStatusAsync();
+                }
+                else
+                {
+                    leftServerBtn.Text = TTSManager.GetLoc("Скрипт не найден!", "找不到脚本！", "Script not found!");
                 }
                 return true;
             };
@@ -2213,6 +2338,10 @@ public static class TTSModMenu
                     {
                         serverStartBtn.Text = TTSManager.GetLoc("Запуск сервера...", "正在启动...", "Starting server...");
                         TTSManager.CheckServerStatusAsync();
+                    }
+                    else
+                    {
+                        serverStartBtn.Text = TTSManager.GetLoc("Скрипт не найден!", "找不到脚本！", "Script not found!");
                     }
                     return true;
                 };
