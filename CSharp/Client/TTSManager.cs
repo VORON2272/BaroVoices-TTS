@@ -1333,54 +1333,7 @@ public static class TTSModMenu
             string pLocal = Path.Combine("LocalMods", "BaroVoices TTS", relativePath);
             if (File.Exists(pLocal) || Directory.Exists(pLocal)) return pLocal;
 
-            // 3. Query Barotrauma's ContentPackageManager for loaded packages
-            try
-            {
-                if (ContentPackageManager.LocalPackages != null)
-                {
-                    foreach (var pkg in ContentPackageManager.LocalPackages)
-                    {
-                        if (pkg != null && !string.IsNullOrEmpty(pkg.Dir))
-                        {
-                            if (pkg.Name.Equals("BaroVoices TTS", StringComparison.OrdinalIgnoreCase) ||
-                                (pkg.UgcId.HasValue && pkg.UgcId.Value.StringRepresentation == "3743418569") ||
-                                pkg.Dir.IndexOf("3743418569", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                pkg.Dir.IndexOf("BaroVoices", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                string candidate = Path.Combine(pkg.Dir, relativePath);
-                                if (File.Exists(candidate) || Directory.Exists(candidate))
-                                    return candidate;
-                            }
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            try
-            {
-                if (ContentPackageManager.AllPackages != null)
-                {
-                    foreach (var pkg in ContentPackageManager.AllPackages)
-                    {
-                        if (pkg != null && !string.IsNullOrEmpty(pkg.Dir))
-                        {
-                            if (pkg.Name.Equals("BaroVoices TTS", StringComparison.OrdinalIgnoreCase) ||
-                                (pkg.UgcId.HasValue && pkg.UgcId.Value.StringRepresentation == "3743418569") ||
-                                pkg.Dir.IndexOf("3743418569", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                pkg.Dir.IndexOf("BaroVoices", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                string candidate = Path.Combine(pkg.Dir, relativePath);
-                                if (File.Exists(candidate) || Directory.Exists(candidate))
-                                    return candidate;
-                            }
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            // 4. Check WorkshopMods and standard Barotrauma root locations (v1.2.2 scanner)
+            // 3. Check WorkshopMods and standard Barotrauma root locations (v1.2.2 scanner)
             List<string> rootDirs = new List<string>
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed"),
@@ -1428,7 +1381,7 @@ public static class TTSModMenu
                 }
             }
 
-            // 5. Assembly location fallback
+            // 4. Assembly location fallback
             string asmLoc = Path.GetDirectoryName(typeof(TTSModPlugin).Assembly.Location);
             if (!string.IsNullOrEmpty(asmLoc))
             {
