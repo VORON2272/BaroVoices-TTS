@@ -1303,14 +1303,29 @@ public static class TTSModMenu
             if (File.Exists(relativePath) || Directory.Exists(relativePath))
                 return relativePath;
 
-            // 1. Direct check: Steam Workshop installed path in AppData for Windows (Mod ID: 3743418569)
+            // 1. Direct check: Steam Workshop installed path for Windows, Linux, and macOS (Mod ID: 3743418569)
             try
             {
-                string appDataWorkshop = Path.Combine(
+                // Windows: %LOCALAPPDATA%\Daedalic Entertainment GmbH\Barotrauma\WorkshopMods\Installed\3743418569
+                string winWorkshop = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed", "3743418569", relativePath);
-                if (File.Exists(appDataWorkshop) || Directory.Exists(appDataWorkshop))
-                    return appDataWorkshop;
+                if (File.Exists(winWorkshop) || Directory.Exists(winWorkshop))
+                    return winWorkshop;
+
+                string homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(homeDir))
+                {
+                    // Linux: ~/.local/share/Daedalic Entertainment GmbH/Barotrauma/WorkshopMods/Installed/3743418569
+                    string linuxWorkshop = Path.Combine(homeDir, ".local", "share", "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed", "3743418569", relativePath);
+                    if (File.Exists(linuxWorkshop) || Directory.Exists(linuxWorkshop))
+                        return linuxWorkshop;
+
+                    // macOS: ~/Library/Application Support/Daedalic Entertainment GmbH/Barotrauma/WorkshopMods/Installed/3743418569
+                    string macWorkshop = Path.Combine(homeDir, "Library", "Application Support", "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed", "3743418569", relativePath);
+                    if (File.Exists(macWorkshop) || Directory.Exists(macWorkshop))
+                        return macWorkshop;
+                }
             }
             catch { }
 
