@@ -219,7 +219,7 @@ else
     uv pip install --python "$VENV_DIR" torch torchaudio --index-url https://download.pytorch.org/whl/cpu || uv pip install --python "$VENV_DIR" torch torchaudio
 fi
 
-uv pip install --python "$VENV_DIR" soundfile flask omegaconf piper-tts requests g2pw unicode_rbnf sentence_stream
+uv pip install --python "$VENV_DIR" soundfile flask omegaconf piper-tts requests g2pw unicode_rbnf sentence_stream "pypinyin>=0.50.0"
 
 echo ""
 echo "=============================================="

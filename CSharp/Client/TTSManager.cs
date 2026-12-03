@@ -4,7 +4,9 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using Barotrauma;
+using Barotrauma.LuaCs;
 using Barotrauma.Networking;
+using Barotrauma.Sounds;
 using MoonSharp.Interpreter;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
@@ -18,9 +20,9 @@ public class TTSModPlugin : IAssemblyPlugin
         try 
         {
             UserData.RegisterType(typeof(TTSManager));
-            if (GameMain.LuaCs != null && GameMain.LuaCs.Lua != null)
+            if (LuaCsSetup.Instance?.Lua != null)
             {
-                GameMain.LuaCs.Lua.Globals["TTSManager"] = typeof(TTSManager);
+                LuaCsSetup.Instance.Lua.Globals["TTSManager"] = typeof(TTSManager);
             }
             TTSManager.Initialize();
         }
@@ -39,7 +41,7 @@ public class TTSModPlugin : IAssemblyPlugin
         {
             harmony = new Harmony("ttsmod.ui");
             harmony.Patch(
-                original: typeof(GUI).GetMethod("TogglePauseMenu", BindingFlags.Public | BindingFlags.Static),
+                original: typeof(GUI).GetMethod("TogglePauseMenu", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null),
                 postfix: new HarmonyMethod(typeof(TTSModMenu).GetMethod("OnTogglePauseMenu", BindingFlags.Public | BindingFlags.Static))
             );
         }
@@ -51,8 +53,10 @@ public class TTSModPlugin : IAssemblyPlugin
     
     public void Dispose() 
     {
-        harmony?.UnpatchAll("ttsmod.ui");
+        harmony?.UnpatchSelf();
         TTSModMenu.CloseMenu();
+        TTSModMenu.DisposeAssets();
+        TTSManager.Shutdown();
     }
 }
 
@@ -71,6 +75,7 @@ public class TTSSettings
     public int SampleRate = 24000;
     public bool EnableVoiceQueue = true;
     public bool EnableSuitMuffle = true;
+    public bool EnableRoomMuffle = true;
     public bool EnableRadioFilter = true;
 }
 
@@ -89,6 +94,7 @@ public class BotVoiceAssignment
     public string VoiceId;
     public string Engine = "silero";
     public int Speed = 0;
+    public bool IsLocked = false;
 }
 
 public class VoiceDef
@@ -117,26 +123,7 @@ public static class TTSManager
 
     public static bool IsFemaleCharacter(Character character)
     {
-        if (character == null || character.Info == null) return false;
-        try
-        {
-            var infoType = character.Info.GetType();
-            var gField = infoType.GetField("Gender", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            string genderStr = gField != null ? gField.GetValue(character.Info)?.ToString() ?? "" : "";
-            if (string.IsNullOrEmpty(genderStr))
-            {
-                var gProp = infoType.GetProperty("Gender", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (gProp != null) genderStr = gProp.GetValue(character.Info)?.ToString() ?? "";
-            }
-            if (string.IsNullOrEmpty(genderStr))
-            {
-                var pProp = infoType.GetProperty("Pronouns", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (pProp != null) genderStr = pProp.GetValue(character.Info)?.ToString() ?? "";
-            }
-            return (genderStr.IndexOf("Female", StringComparison.OrdinalIgnoreCase) >= 0 || genderStr.IndexOf("She", StringComparison.OrdinalIgnoreCase) >= 0);
-        }
-        catch { }
-        return false;
+        return character?.Info != null && character.Info.IsFemale;
     }
 
     public static List<Character> GetCrewBots()
@@ -290,13 +277,43 @@ public static class TTSManager
         get => Settings.EnableSuitMuffle; 
         set { Settings.EnableSuitMuffle = value; SaveSettings(); }
     }
+    public static bool EnableRoomMuffle 
+    { 
+        get => Settings.EnableRoomMuffle; 
+        set { Settings.EnableRoomMuffle = value; SaveSettings(); }
+    }
     public static bool EnableRadioFilter 
     { 
         get => Settings.EnableRadioFilter; 
         set { Settings.EnableRadioFilter = value; SaveSettings(); }
     }
 
-    private static List<Tuple<Barotrauma.Sounds.SoundChannel, Character, string>> activeVoiceChannels = new List<Tuple<Barotrauma.Sounds.SoundChannel, Character, string>>();
+    private sealed class ActiveVoiceChannel
+    {
+        public SoundChannel Channel;
+        public Sound Sound;
+        public Character Character;
+        public string MsgType;
+        public string TempFile;
+        public double NextMuffleCheckTime;
+    }
+
+    private sealed class PendingVoiceLoad
+    {
+        public Sound Sound;
+        public Character Character;
+        public int SafeVolume;
+        public string MsgType;
+        public string TempFile;
+        public double TimeoutAt;
+    }
+
+    private static readonly List<ActiveVoiceChannel> activeVoiceChannels = new List<ActiveVoiceChannel>();
+    private static readonly List<PendingVoiceLoad> pendingVoiceLoads = new List<PendingVoiceLoad>();
+    private static readonly ConcurrentDictionary<Character, double> playbackReservations = new ConcurrentDictionary<Character, double>();
+    private static double radioReservationUntil = 0;
+    private static string lastRenderedStatusText = null;
+    private static bool? lastRenderedServerRunning = null;
 
     public static void Log(string message)
     {
@@ -321,32 +338,48 @@ public static class TTSManager
             catch (Exception e) { TTSManager.Log("[BaroVoices TTS] MainThread Action Error: " + e.Message); }
         }
 
-        checkServerTimer -= 1f / 60f;
+        double step = Timing.Step > 0 ? Timing.Step : (1.0 / 60.0);
+        checkServerTimer -= (float)step;
         if (checkServerTimer <= 0f)
         {
-            checkServerTimer = 1.0f;
+            checkServerTimer = TTSModMenu.IsOpen ? 1.5f : (IsServerRunning ? 3.5f : 2.0f);
             CheckServerStatusAsync();
         }
 
         if (StatusLabelRef != null && StatusLabelRef.RectTransform != null && StatusLabelRef.RectTransform.Parent != null)
         {
-            StatusLabelRef.TextColor = IsServerRunning ? Color.LimeGreen : Color.Tomato;
-            string prefix = IsRussianLanguage ? "● Сервер: " : (IsChineseLanguage ? "● 服务器: " : "● Server: ");
-            StatusLabelRef.Text = prefix + ServerStatusText;
+            if (lastRenderedServerRunning != IsServerRunning || lastRenderedStatusText != ServerStatusText)
+            {
+                lastRenderedServerRunning = IsServerRunning;
+                lastRenderedStatusText = ServerStatusText;
+                StatusLabelRef.TextColor = IsServerRunning ? Color.LimeGreen : Color.Tomato;
+                string prefix = IsRussianLanguage ? "● Сервер: " : (IsChineseLanguage ? "● 服务器: " : "● Server: ");
+                StatusLabelRef.Text = prefix + ServerStatusText;
+            }
         }
+
+        double now = Timing.TotalTime;
+
+        ProcessPendingVoiceLoads(now);
 
         lock (activeVoiceChannels)
         {
             for (int i = activeVoiceChannels.Count - 1; i >= 0; i--)
             {
-                var tuple = activeVoiceChannels[i];
-                var channel = tuple.Item1;
-                var character = tuple.Item2;
-
-                var msgType = tuple.Item3;
+                var entry = activeVoiceChannels[i];
+                var channel = entry.Channel;
+                var character = entry.Character;
+                var msgType = entry.MsgType;
 
                 if (channel == null || !channel.IsPlaying)
                 {
+                    try { channel?.Dispose(); } catch { }
+                    try { entry.Sound?.Dispose(); } catch { }
+                    if (!string.IsNullOrEmpty(entry.TempFile))
+                    {
+                        string pathToDel = entry.TempFile;
+                        try { if (File.Exists(pathToDel)) File.Delete(pathToDel); } catch { }
+                    }
                     activeVoiceChannels.RemoveAt(i);
                 }
                 else if (character != null && !character.Removed)
@@ -356,82 +389,87 @@ public static class TTSManager
                         channel.Position = new Vector3(character.WorldPosition.X, character.WorldPosition.Y, 0f);
                     }
                     
-                    if (msgType != "Radio" && Character.Controlled != null)
+                    if (msgType != "Radio" && msgType != "Preview" && Character.Controlled != null && now >= entry.NextMuffleCheckTime)
                     {
-                        bool isDifferentHull = character.CurrentHull != Character.Controlled.CurrentHull;
-                        bool isMuffled = isDifferentHull;
-                        
-                        if (isDifferentHull && character.CurrentHull != null && Character.Controlled.CurrentHull != null)
-                        {
-                            try
-                            {
-                                foreach (var gap in character.CurrentHull.ConnectedGaps)
-                                {
-                                    if (gap.IsRoomToRoom && gap.Open > 0.1f)
-                                    {
-                                        foreach (var linked in gap.linkedTo)
-                                        {
-                                            if (linked == Character.Controlled.CurrentHull)
-                                            {
-                                                isMuffled = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if (!isMuffled) break;
-                                }
-                            }
-                            catch { }
-                        }
-
-                        if (Settings.EnableSuitMuffle && msgType == "MuffledLocal") isMuffled = true;
-
-                        if (character.AnimController != null && character.AnimController.HeadInWater)
-                        {
-                            if (Settings.EnableSuitMuffle)
-                            {
-                                bool hasSuit = IsWearingHelmetOrClosedSuit(character);
-                                if (!hasSuit)
-                                {
-                                    isMuffled = true;
-                                }
-                            }
-                        }
-
-                        channel.Muffled = isMuffled;
+                        entry.NextMuffleCheckTime = now + 0.10;
+                        channel.Muffled = ShouldMuffleLocalSpeech(character, msgType);
                     }
                 }
             }
         }
 
-        if (Settings.EnableVoiceQueue)
+        if (Settings.EnableVoiceQueue && (!characterVoiceQueues.IsEmpty || !globalVoiceQueue.IsEmpty))
         {
-            var charKeys = new List<Character>(characterVoiceQueues.Keys);
-            foreach (var ch in charKeys)
+            // Check if radio channel is occupied by active playback or reservation
+            bool isRadioBusy = (now < radioReservationUntil);
+            if (!isRadioBusy)
             {
+                lock (activeVoiceChannels)
+                {
+                    for (int i = 0; i < activeVoiceChannels.Count; i++)
+                    {
+                        var entry = activeVoiceChannels[i];
+                        if (entry.MsgType == "Radio" && entry.Channel != null && entry.Channel.IsPlaying)
+                        {
+                            isRadioBusy = true;
+                            radioReservationUntil = now + 0.20; // 200ms gap after radio speech
+                            break;
+                        }
+                    }
+                }
+            }
+
+            foreach (var kvp in characterVoiceQueues)
+            {
+                var ch = kvp.Key;
+                var queue = kvp.Value;
                 if (ch == null || ch.Removed)
                 {
                     characterVoiceQueues.TryRemove(ch, out _);
+                    playbackReservations.TryRemove(ch, out double _);
                     continue;
                 }
 
-                if (characterVoiceQueues.TryGetValue(ch, out var queue) && !queue.IsEmpty)
+                if (queue != null && !queue.IsEmpty)
                 {
-                    bool isSpeaking = false;
-                    lock (activeVoiceChannels)
+                    // If next audio is Radio and radio is busy, wait without blocking other sounds
+                    if (isRadioBusy && queue.TryPeek(out var peekAudio) && peekAudio.MsgType == "Radio")
                     {
-                        for (int i = 0; i < activeVoiceChannels.Count; i++)
+                        continue;
+                    }
+
+                    bool isSpeaking = false;
+                    // Check reservation lock window (covers async sound loading and buffer startup)
+                    if (playbackReservations.TryGetValue(ch, out double resUntil) && now < resUntil)
+                    {
+                        isSpeaking = true;
+                    }
+                    else
+                    {
+                        lock (activeVoiceChannels)
                         {
-                            if (activeVoiceChannels[i].Item2 == ch && activeVoiceChannels[i].Item1 != null && activeVoiceChannels[i].Item1.IsPlaying)
+                            for (int i = 0; i < activeVoiceChannels.Count; i++)
                             {
-                                isSpeaking = true;
-                                break;
+                                var entry = activeVoiceChannels[i];
+                                if (entry.Character == ch && entry.Channel != null && entry.Channel.IsPlaying)
+                                {
+                                    isSpeaking = true;
+                                    playbackReservations[ch] = now + 0.20; // 200ms natural gap between phrases
+                                    break;
+                                }
                             }
                         }
                     }
 
                     if (!isSpeaking && queue.TryDequeue(out var nextAudio))
                     {
+                        // Reserve slot immediately to prevent parallel dequeuing during sound startup
+                        playbackReservations[ch] = now + 1.5;
+                        if (nextAudio.MsgType == "Radio")
+                        {
+                            radioReservationUntil = now + 1.5;
+                            isRadioBusy = true;
+                        }
                         PlayWavBytes(nextAudio.Character, nextAudio.WavBytes, nextAudio.Volume, nextAudio.MsgType, nextAudio.Distance);
                     }
                 }
@@ -444,7 +482,8 @@ public static class TTSManager
                 {
                     for (int i = 0; i < activeVoiceChannels.Count; i++)
                     {
-                        if (activeVoiceChannels[i].Item2 == null && activeVoiceChannels[i].Item1 != null && activeVoiceChannels[i].Item1.IsPlaying)
+                        var entry = activeVoiceChannels[i];
+                        if (entry.Character == null && entry.Channel != null && entry.Channel.IsPlaying)
                         {
                             isGlobalSpeaking = true;
                             break;
@@ -459,7 +498,6 @@ public static class TTSManager
             }
         }
     }
-
     public static List<string> GetAvailableVoices()
     {
         return new List<string> { "aidar", "baya", "kseniya", "xenia", "eugene", "ru_ruslan", "ru_denis", "en_0", "en_1", "en_2", "en_3", "en_4", "en_5", "en_6", "en_7", "en_13", "en_15", "en_22" };
@@ -613,81 +651,210 @@ public static class TTSManager
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "BarotraumaTTS");
             if (!Directory.Exists(tempDir)) Directory.CreateDirectory(tempDir);
-            
-            string tempFile = Path.Combine(tempDir, "tts_" + Guid.NewGuid().ToString() + ".ogg");
+
+            string tempFile = Path.Combine(tempDir, "tts_" + Guid.NewGuid().ToString("N") + ".ogg");
             File.WriteAllBytes(tempFile, wavBytes);
 
             int safeVolume = Math.Max(10, volume);
             TTSManager.Log($"[BaroVoices TTS] PlayWavBytes: Saved temp file {tempFile}. Volume: {safeVolume}");
 
-            var sound = GameMain.SoundManager.LoadSound(tempFile, false);
-            if (sound != null)
-            {
-                TTSManager.Log("[BaroVoices TTS] Sound loaded. Waiting 150ms before Play()...");
-                Task.Delay(150).ContinueWith(_ => {
-                    try
-                    {
-                        float gain = (safeVolume / 100f) * 2.5f;
-                        Vector2 pos = character != null ? character.WorldPosition : (Character.Controlled != null ? Character.Controlled.WorldPosition : Vector2.Zero);
-                        
-                        var channel = (msgType == "Radio" || msgType == "Preview" || character == null) ? sound.Play(gain) : sound.Play(gain, 1500f, pos);
-                        if (channel != null)
-                        {
-                            if (msgType == "Preview") channel.Muffled = false;
-                            else if (Settings.EnableSuitMuffle && msgType == "MuffledLocal") channel.Muffled = true;
-                            else channel.Muffled = false;
-                            
-                            lock (activeVoiceChannels) { activeVoiceChannels.Add(Tuple.Create(channel, character, msgType)); }
-                            TTSManager.Log("[BaroVoices TTS] SUCCESS: Audio channel started playing.");
-                        }
-                        else
-                        {
-                            TTSManager.Log("[BaroVoices TTS] WARNING: sound.Play() returned null! Retrying in 250ms...");
-                            Task.Delay(250).ContinueWith(__ => {
-                                try
-                                {
-                                    float retryGain = (safeVolume / 100f) * 2.5f;
-                                    Vector2 retryPos = character != null ? character.WorldPosition : (Character.Controlled != null ? Character.Controlled.WorldPosition : Vector2.Zero);
-                                    var retryChannel = (msgType == "Radio" || msgType == "Preview" || character == null) ? sound.Play(retryGain) : sound.Play(retryGain, 1500f, retryPos);
-                                    if (retryChannel != null)
-                                    {
-                                        if (msgType == "Preview") retryChannel.Muffled = false;
-                                        else if (Settings.EnableSuitMuffle && msgType == "MuffledLocal") retryChannel.Muffled = true;
-                                        else retryChannel.Muffled = false;
-                                        
-                                        lock (activeVoiceChannels) { activeVoiceChannels.Add(Tuple.Create(retryChannel, character, msgType)); }
-                                        TTSManager.Log("[BaroVoices TTS] SUCCESS: Audio channel started playing on retry.");
-                                    }
-                                    else
-                                    {
-                                        TTSManager.Log("[BaroVoices TTS] ERROR: sound.Play() failed on retry.");
-                                    }
-                                }
-                                catch (Exception ex2)
-                                {
-                                    TTSManager.Log("[BaroVoices TTS] Retry Play Error: " + ex2.Message);
-                                }
-                            });
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        TTSManager.Log("[BaroVoices TTS] Delayed Play Error: " + ex.Message);
-                    }
-                });
-            }
-            else
-            {
-                TTSManager.Log("[BaroVoices TTS] ERROR: LoadSound returned null.");
-            }
-
-            Task.Delay(15000).ContinueWith(_ => {
-                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
-            });
+            RunOnMainThread(() => StartSoundPlaybackOnMainThread(character, tempFile, safeVolume, msgType, allowRetry: true));
         }
         catch (Exception ex)
         {
+            if (character != null) playbackReservations.TryRemove(character, out double _);
+            if (msgType == "Radio") radioReservationUntil = 0;
             TTSManager.Log("[BaroVoices TTS] PlayWavBytes Error: " + ex.Message);
+        }
+    }
+
+    private static void StartSoundPlaybackOnMainThread(Character character, string tempFile, int safeVolume, string msgType, bool allowRetry)
+    {
+        try
+        {
+            var sound = GameMain.SoundManager?.LoadSound(tempFile, false);
+            if (sound == null)
+            {
+                if (character != null) playbackReservations.TryRemove(character, out double _);
+                if (msgType == "Radio") radioReservationUntil = 0;
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                TTSManager.Log("[BaroVoices TTS] ERROR: LoadSound returned null.");
+                return;
+            }
+
+            if (!sound.Loading)
+            {
+                PlayLoadedSound(sound, character, tempFile, safeVolume, msgType);
+                return;
+            }
+
+            double now = Timing.TotalTime;
+            if (character != null) playbackReservations[character] = now + 2.5;
+            if (msgType == "Radio") radioReservationUntil = now + 2.5;
+
+            lock (pendingVoiceLoads)
+            {
+                pendingVoiceLoads.Add(new PendingVoiceLoad
+                {
+                    Sound = sound,
+                    Character = character,
+                    SafeVolume = safeVolume,
+                    MsgType = msgType,
+                    TempFile = tempFile,
+                    TimeoutAt = now + 5.0
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            if (character != null) playbackReservations.TryRemove(character, out double _);
+            if (msgType == "Radio") radioReservationUntil = 0;
+            TTSManager.Log("[BaroVoices TTS] StartSoundPlayback Error: " + ex.Message);
+        }
+    }
+
+    private static void ProcessPendingVoiceLoads(double now)
+    {
+        List<PendingVoiceLoad> ready = null;
+        lock (pendingVoiceLoads)
+        {
+            if (pendingVoiceLoads.Count == 0) return;
+            for (int i = pendingVoiceLoads.Count - 1; i >= 0; i--)
+            {
+                var item = pendingVoiceLoads[i];
+                if (item.Sound == null || item.Sound.Disposed || now > item.TimeoutAt)
+                {
+                    pendingVoiceLoads.RemoveAt(i);
+                    try { item.Sound?.Dispose(); } catch { }
+                    try { if (!string.IsNullOrEmpty(item.TempFile) && File.Exists(item.TempFile)) File.Delete(item.TempFile); } catch { }
+                    if (item.Character != null) playbackReservations.TryRemove(item.Character, out double _);
+                    if (item.MsgType == "Radio") radioReservationUntil = 0;
+                    TTSManager.Log("[BaroVoices TTS] WARNING: Timed out waiting for sound decode.");
+                }
+                else if (!item.Sound.Loading)
+                {
+                    pendingVoiceLoads.RemoveAt(i);
+                    ready ??= new List<PendingVoiceLoad>();
+                    ready.Add(item);
+                }
+            }
+        }
+
+        if (ready != null)
+        {
+            foreach (var item in ready)
+            {
+                PlayLoadedSound(item.Sound, item.Character, item.TempFile, item.SafeVolume, item.MsgType);
+            }
+        }
+    }
+
+    private static bool ShouldMuffleLocalSpeech(Character speaker, string msgType)
+    {
+        if (msgType == "Radio" || msgType == "Preview")
+        {
+            return false;
+        }
+
+        if (Settings.EnableSuitMuffle)
+        {
+            if (msgType == "MuffledLocal") return true;
+
+            var listener = Character.Controlled;
+            if (listener != null)
+            {
+                if (IsWearingHelmetOrClosedSuit(listener)) return true;
+                if (listener.AnimController != null && listener.AnimController.HeadInWater) return true;
+            }
+
+            if (speaker != null)
+            {
+                if (IsWearingHelmetOrClosedSuit(speaker)) return true;
+                if (speaker.AnimController != null && speaker.AnimController.HeadInWater) return true;
+            }
+        }
+
+        if (Settings.EnableRoomMuffle && speaker != null && Character.Controlled != null)
+        {
+            bool isDifferentHull = speaker.CurrentHull != Character.Controlled.CurrentHull;
+            if (!isDifferentHull) return false;
+
+            if (speaker.CurrentHull != null && Character.Controlled.CurrentHull != null)
+            {
+                try
+                {
+                    foreach (var gap in speaker.CurrentHull.ConnectedGaps)
+                    {
+                        if (gap.IsRoomToRoom && gap.Open > 0.1f)
+                        {
+                            foreach (var linked in gap.linkedTo)
+                            {
+                                if (linked == Character.Controlled.CurrentHull)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void PlayLoadedSound(Sound sound, Character character, string tempFile, int safeVolume, string msgType)
+    {
+        try
+        {
+            float gain = (safeVolume / 100f) * 2.5f;
+            Vector2 pos = character != null ? character.WorldPosition : (Character.Controlled != null ? Character.Controlled.WorldPosition : Vector2.Zero);
+            bool initialMuffle = ShouldMuffleLocalSpeech(character, msgType);
+
+            var channel = (msgType == "Radio" || msgType == "Preview" || character == null)
+                ? sound.Play(null, gain, 1f, initialMuffle)
+                : sound.Play(gain, 2200f, pos, initialMuffle);
+
+            if (channel != null && channel.IsPlaying)
+            {
+                channel.Muffled = initialMuffle;
+
+                lock (activeVoiceChannels)
+                {
+                    activeVoiceChannels.Add(new ActiveVoiceChannel
+                    {
+                        Channel = channel,
+                        Sound = sound,
+                        Character = character,
+                        MsgType = msgType,
+                        TempFile = tempFile,
+                        NextMuffleCheckTime = Timing.TotalTime + 0.10
+                    });
+                }
+                if (character != null) playbackReservations[character] = Timing.TotalTime + 0.20;
+                if (msgType == "Radio") radioReservationUntil = Timing.TotalTime + 0.20;
+                TTSManager.Log("[BaroVoices TTS] SUCCESS: Audio channel started playing.");
+            }
+            else
+            {
+                try { channel?.Dispose(); } catch { }
+                try { sound?.Dispose(); } catch { }
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                if (character != null) playbackReservations.TryRemove(character, out double _);
+                if (msgType == "Radio") radioReservationUntil = 0;
+                TTSManager.Log("[BaroVoices TTS] ERROR: sound.Play() failed or did not start.");
+            }
+        }
+        catch (Exception ex)
+        {
+            try { sound?.Dispose(); } catch { }
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            if (character != null) playbackReservations.TryRemove(character, out double _);
+            if (msgType == "Radio") radioReservationUntil = 0;
+            TTSManager.Log("[BaroVoices TTS] PlayLoadedSound Error: " + ex.Message);
         }
     }
 
@@ -713,6 +880,16 @@ public static class TTSManager
         }
     }
 
+    private static readonly Identifier TagDivingHelmet = new Identifier("divinghelmet");
+    private static readonly Identifier TagDeepDiving = new Identifier("deepdiving");
+    private static readonly Identifier TagDiving = new Identifier("diving");
+    private static readonly Identifier TagDivingMask = new Identifier("divingmask");
+    private static readonly Identifier TagMask = new Identifier("mask");
+    private static readonly Identifier TagDivingSuit = new Identifier("divingsuit");
+    private static readonly Identifier TagDeepDivingLarge = new Identifier("deepdivinglarge");
+
+    private static readonly FieldInfo WearableLimbTypeField = typeof(Barotrauma.Items.Components.Wearable).GetField("limbType", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
     public static bool IsWearingHelmetOrClosedSuit(Character character)
     {
         if (character == null) return false;
@@ -720,63 +897,39 @@ public static class TTSManager
         try
         {
             // 1. If character has their face covered by status effects (helmets, masks, vanilla suits)
-            try
-            {
-                if (character.HideFace) return true;
-            }
-            catch { }
+            if (character.HideFace) return true;
 
             if (character.Inventory == null) return false;
 
             // 2. Check Head slot directly for diving helmet, diving mask, or breathing gear
-            Item headItem = null;
-            try
-            {
-                headItem = character.Inventory.GetItemInLimbSlot(InvSlotType.Head);
-            }
-            catch { }
-
+            Item headItem = character.Inventory.GetItemInLimbSlot(InvSlotType.Head);
             if (headItem != null)
             {
-                if (headItem.HasTag("divinghelmet") || headItem.HasTag("deepdiving") || 
-                    headItem.HasTag("diving") || headItem.HasTag("divingmask") || 
-                    headItem.HasTag("mask") || headItem.HasTag("divingsuit"))
+                if (headItem.HasTag(TagDivingHelmet) || headItem.HasTag(TagDeepDiving) || 
+                    headItem.HasTag(TagDiving) || headItem.HasTag(TagDivingMask) || 
+                    headItem.HasTag(TagMask) || headItem.HasTag(TagDivingSuit))
                 {
                     return true;
                 }
             }
 
             // 3. Check OuterClothes (Suit) slot
-            Item outerItem = null;
-            try
-            {
-                outerItem = character.Inventory.GetItemInLimbSlot(InvSlotType.OuterClothes);
-            }
-            catch { }
-
+            Item outerItem = character.Inventory.GetItemInLimbSlot(InvSlotType.OuterClothes);
             if (outerItem != null)
             {
-                if (outerItem.HasTag("divingsuit") || outerItem.HasTag("deepdiving") || outerItem.HasTag("deepdivinglarge"))
+                if (outerItem.HasTag(TagDivingSuit) || outerItem.HasTag(TagDeepDiving) || outerItem.HasTag(TagDeepDivingLarge))
                 {
                     // Check if this outer suit has an integrated head cover (like vanilla suits)
                     // or is a modular body suit without head coverage (like Tidebreakers)
-                    try
+                    var wearable = outerItem.GetComponent<Barotrauma.Items.Components.Wearable>();
+                    if (wearable != null && WearableLimbTypeField != null && WearableLimbTypeField.GetValue(wearable) is LimbType[] limbs)
                     {
-                        var wearable = outerItem.GetComponent<Barotrauma.Items.Components.Wearable>();
-                        if (wearable != null)
+                        if (Array.IndexOf(limbs, LimbType.Head) >= 0)
                         {
-                            var limbField = wearable.GetType().GetField("limbType", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
-                            if (limbField != null && limbField.GetValue(wearable) is LimbType[] limbs)
-                            {
-                                if (Array.IndexOf(limbs, LimbType.Head) >= 0)
-                                {
-                                    return true; // Suit has integrated head/helmet piece
-                                }
-                                return false; // Modular suit body without head piece (Tidebreakers)
-                            }
+                            return true; // Suit has integrated head/helmet piece
                         }
+                        return false; // Modular suit body without head piece (Tidebreakers)
                     }
-                    catch { }
 
                     // Fallback: only consider muffled if head is also covered
                     if (headItem != null) return true;
@@ -829,9 +982,21 @@ public static class TTSManager
         catch { }
     }
 
+    public static int GetDeterministicHashCode(string str)
+    {
+        if (string.IsNullOrEmpty(str)) return 0;
+        uint hash = 2166136261;
+        for (int i = 0; i < str.Length; i++)
+        {
+            hash ^= (uint)str[i];
+            hash *= 16777619;
+        }
+        return unchecked((int)hash);
+    }
+
     public static string GetDeterministicBotVoice(string charName, bool isFemale)
     {
-        int hash = Math.Abs(charName.GetHashCode());
+        int hash = (GetDeterministicHashCode(charName) & 0x7FFFFFFF);
         if (IsChineseLanguage)
         {
             if (isFemale)
@@ -857,12 +1022,23 @@ public static class TTSManager
         }
     }
 
+    private static string NormalizeMessageType(string msgType)
+    {
+        if (string.IsNullOrEmpty(msgType)) return "Default";
+        if (Enum.TryParse<ChatMessageType>(msgType, true, out var parsed))
+        {
+            return parsed.ToString();
+        }
+        return msgType;
+    }
+
     public static void Speak(Character character, string text, string msgType = "Default")
     {
         if (string.IsNullOrWhiteSpace(text)) return;
         if (character == null) return;
+        msgType = NormalizeMessageType(msgType);
         if (text.StartsWith("[BaroVoices", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[TTS", StringComparison.OrdinalIgnoreCase)) return;
-        if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox") return;
+        if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox" || msgType == "ServerMessageBoxInGame" || msgType == "Error" || msgType == "Dead" || msgType == "ServerLog" || msgType == "BlockedBySpamFilter") return;
         if (character.IsBot && !Settings.EnableBotTTS) return;
         string charName = character.Name;
 
@@ -920,7 +1096,7 @@ public static class TTSManager
         }
         else if (Settings.EnableUniqueVoices)
         {
-            int hash = character != null ? character.ID : Math.Abs(charName.GetHashCode());
+            int hash = character != null ? character.ID : (GetDeterministicHashCode(charName) & 0x7FFFFFFF);
             if (character != null && character.Info != null)
             {
                 if (IsFemaleCharacter(character))
@@ -969,8 +1145,9 @@ public static class TTSManager
     {
         if (string.IsNullOrWhiteSpace(text)) return;
         if (character == null) return;
+        msgType = NormalizeMessageType(msgType);
         if (text.StartsWith("[BaroVoices", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[TTS", StringComparison.OrdinalIgnoreCase)) return;
-        if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox") return;
+        if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox" || msgType == "ServerMessageBoxInGame" || msgType == "Error" || msgType == "Dead" || msgType == "ServerLog" || msgType == "BlockedBySpamFilter") return;
         if (character.IsBot && !Settings.EnableBotTTS) return;
         
         string voice = string.IsNullOrEmpty(customVoice) ? "baya" : customVoice;
@@ -1017,10 +1194,70 @@ public static class TTSManager
         SendTTSRequest(null, text, finalVoice, finalRate, finalVolume, "Preview", 0f, finalBoost, finalEngine);
     }
 
+    public static void DetectGameLanguage()
+    {
+        bool isRussian = false;
+        bool isChinese = false;
+        try
+        {
+            string langStr = GameSettings.CurrentConfig.Language.Value.Value ?? GameSettings.CurrentConfig.Language.ToString() ?? "";
+            langStr = langStr.ToLowerInvariant();
+            if (langStr.Contains("ru")) isRussian = true;
+            if (langStr.Contains("chinese") || langStr.Contains("zh")) isChinese = true;
+        }
+        catch { }
+        IsRussianLanguage = isRussian;
+        IsChineseLanguage = isChinese;
+    }
+
+    public static void CleanupTempAudioFiles()
+    {
+        try
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "BarotraumaTTS");
+            if (Directory.Exists(tempDir))
+            {
+                foreach (var file in Directory.GetFiles(tempDir, "tts_*.ogg"))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+        }
+        catch { }
+    }
+
     public static void Initialize()
     {
+        DetectGameLanguage();
+        CleanupTempAudioFiles();
         LoadSettings();
         LoadBotVoices();
+    }
+
+    public static void Shutdown()
+    {
+        lock (pendingVoiceLoads)
+        {
+            for (int i = pendingVoiceLoads.Count - 1; i >= 0; i--)
+            {
+                try { pendingVoiceLoads[i].Sound?.Dispose(); } catch { }
+            }
+            pendingVoiceLoads.Clear();
+        }
+        lock (activeVoiceChannels)
+        {
+            for (int i = activeVoiceChannels.Count - 1; i >= 0; i--)
+            {
+                var entry = activeVoiceChannels[i];
+                try { entry.Channel?.Dispose(); } catch { }
+                try { entry.Sound?.Dispose(); } catch { }
+            }
+            activeVoiceChannels.Clear();
+        }
+        characterVoiceQueues.Clear();
+        playbackReservations.Clear();
+        while (globalVoiceQueue.TryDequeue(out _)) { }
+        CleanupTempAudioFiles();
     }
 
     public static bool IsMacOS()
@@ -1080,12 +1317,43 @@ public static class TTSManager
         return "LocalMods/BaroVoices TTS/" + scriptName;
     }
 
+    public static string GetConfigDirectory()
+    {
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localAppData))
+            {
+                string dir = Path.Combine(localAppData, "Daedalic Entertainment GmbH", "Barotrauma", "BaroVoices");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    public static string GetConfigFilePath(string fileName)
+    {
+        string dir = GetConfigDirectory();
+        if (!string.IsNullOrEmpty(dir))
+        {
+            string newPath = Path.Combine(dir, fileName);
+            if (!File.Exists(newPath) && File.Exists(fileName))
+            {
+                try { File.Copy(fileName, newPath, true); } catch { }
+            }
+            return newPath;
+        }
+        return fileName;
+    }
+
     private static void LoadSettings()
     {
         try
         {
             Settings = new TTSSettings();
-            string path = "TTSModSettings.txt";
+            string path = GetConfigFilePath("TTSModSettings.txt");
             if (System.IO.File.Exists(path))
             {
                 string[] lines = System.IO.File.ReadAllLines(path);
@@ -1109,6 +1377,7 @@ public static class TTSManager
                         if (k == "TTSEngine") Settings.TTSEngine = v;
                         if (k == "EnableVoiceQueue" && bool.TryParse(v, out bool evq)) Settings.EnableVoiceQueue = evq;
                         if (k == "EnableSuitMuffle" && bool.TryParse(v, out bool esm)) Settings.EnableSuitMuffle = esm;
+                        if (k == "EnableRoomMuffle" && bool.TryParse(v, out bool erm)) Settings.EnableRoomMuffle = erm;
                         if (k == "EnableRadioFilter" && bool.TryParse(v, out bool erf)) Settings.EnableRadioFilter = erf;
                     }
                 }
@@ -1142,9 +1411,10 @@ public static class TTSManager
                 "TTSEngine=" + Settings.TTSEngine,
                 "EnableVoiceQueue=" + Settings.EnableVoiceQueue,
                 "EnableSuitMuffle=" + Settings.EnableSuitMuffle,
+                "EnableRoomMuffle=" + Settings.EnableRoomMuffle,
                 "EnableRadioFilter=" + Settings.EnableRadioFilter
             };
-            System.IO.File.WriteAllLines("TTSModSettings.txt", lines);
+            System.IO.File.WriteAllLines(GetConfigFilePath("TTSModSettings.txt"), lines);
         }
         catch (Exception ex)
         {
@@ -1157,7 +1427,7 @@ public static class TTSManager
         try
         {
             BotVoices.Clear();
-            string path = "TTSBotVoices.txt";
+            string path = GetConfigFilePath("TTSBotVoices.txt");
             if (File.Exists(path))
             {
                 string[] lines = File.ReadAllLines(path);
@@ -1168,17 +1438,20 @@ public static class TTSManager
                     if (parts.Length == 2)
                     {
                         string botName = parts[0].Trim();
-                        string[] vals = parts[1].Split(',');
-                        string vId = vals.Length > 0 ? vals[0].Trim() : "aidar";
-                        string eng = vals.Length > 1 ? vals[1].Trim() : "silero";
+                        // Поддержка как запятой (штатный формат), так и двоеточия (для гибкости миграции):
+                        string[] vals = parts[1].Split(new char[] { ',', ':' });
+                        string vId = vals.Length > 0 && !string.IsNullOrWhiteSpace(vals[0]) ? vals[0].Trim() : "aidar";
+                        string eng = vals.Length > 1 && !string.IsNullOrWhiteSpace(vals[1]) ? vals[1].Trim() : "silero";
                         int spd = 0;
                         if (vals.Length > 2) int.TryParse(vals[2].Trim(), out spd);
+                        bool isLocked = vals.Length > 3 && bool.TryParse(vals[3].Trim(), out bool locked) && locked;
                         BotVoices[botName] = new BotVoiceAssignment
                         {
                             BotName = botName,
                             VoiceId = vId,
                             Engine = string.IsNullOrEmpty(eng) ? "silero" : eng,
-                            Speed = spd
+                            Speed = spd,
+                            IsLocked = isLocked
                         };
                     }
                 }
@@ -1194,15 +1467,16 @@ public static class TTSManager
     {
         try
         {
-            var lines = new List<string> { "# BaroVoices TTS - Bot Voice Catalog Assignments", "# BotName=VoiceId,Engine,Speed" };
+            string path = GetConfigFilePath("TTSBotVoices.txt");
+            var lines = new List<string> { "# BaroVoices TTS - Bot Voice Catalog Assignments", "# BotName=VoiceId,Engine,Speed,IsLocked" };
             foreach (var kvp in BotVoices)
             {
                 if (kvp.Value != null)
                 {
-                    lines.Add($"{kvp.Key}={kvp.Value.VoiceId},{kvp.Value.Engine},{kvp.Value.Speed}");
+                    lines.Add($"{kvp.Key}={kvp.Value.VoiceId},{kvp.Value.Engine},{kvp.Value.Speed},{(kvp.Value.IsLocked ? "true" : "false")}");
                 }
             }
-            File.WriteAllLines("TTSBotVoices.txt", lines);
+            File.WriteAllLines(path, lines);
         }
         catch (Exception ex)
         {
@@ -1210,10 +1484,54 @@ public static class TTSManager
         }
     }
 }
-
 public static class TTSModMenu
 {
     private static GUIFrame currentFrame;
+    public static bool IsOpen => currentFrame != null;
+
+    private static Sprite cachedPosterSprite;
+    private static Sprite cachedPlaySprite;
+    private static readonly Sprite[] cachedTabSprites = new Sprite[7];
+
+    private static Sprite GetOrCreatePosterSprite(string posterPath)
+    {
+        if (cachedPosterSprite == null && File.Exists(posterPath))
+        {
+            cachedPosterSprite = new Sprite(posterPath, Vector2.Zero);
+        }
+        return cachedPosterSprite;
+    }
+
+    private static Sprite GetOrCreatePlaySprite(string iconAtlasPath)
+    {
+        if (cachedPlaySprite == null && File.Exists(iconAtlasPath))
+        {
+            cachedPlaySprite = new Sprite(iconAtlasPath, new Rectangle(384, 0, 64, 64), null, 0f);
+        }
+        return cachedPlaySprite;
+    }
+
+    private static Sprite GetOrCreateTabSprite(int index, string iconAtlasPath, Rectangle srcRect)
+    {
+        if (index >= 0 && index < cachedTabSprites.Length && cachedTabSprites[index] == null && File.Exists(iconAtlasPath))
+        {
+            cachedTabSprites[index] = new Sprite(iconAtlasPath, srcRect, null, 0f);
+        }
+        return (index >= 0 && index < cachedTabSprites.Length) ? cachedTabSprites[index] : null;
+    }
+
+    public static void DisposeAssets()
+    {
+        try { cachedPosterSprite?.Remove(); } catch { }
+        cachedPosterSprite = null;
+        try { cachedPlaySprite?.Remove(); } catch { }
+        cachedPlaySprite = null;
+        for (int i = 0; i < cachedTabSprites.Length; i++)
+        {
+            try { cachedTabSprites[i]?.Remove(); } catch { }
+            cachedTabSprites[i] = null;
+        }
+    }
 
     private static List<GUIComponent> GetChildren(GUIComponent component)
     {
@@ -1235,35 +1553,65 @@ public static class TTSModMenu
                 GUIFrame pauseMenu = GUI.PauseMenu;
                 if (pauseMenu == null) return;
 
-                List<GUIComponent> children = GetChildren(pauseMenu);
-                if (children.Count > 1)
+                GUIFrame innerFrame = null;
+                foreach (GUIComponent child in pauseMenu.Children)
                 {
-                    List<GUIComponent> children2 = GetChildren(children[1]);
-                    if (children2.Count > 0)
+                    if (child is GUIFrame frame && frame.CountChildren > 0)
                     {
-                        for (int i = 0; i < children2.Count; i++)
-                        {
-                            if (children2[i] is GUIButton existingBtn && existingBtn.Text == "BaroVoices TTS")
-                            {
-                                return;
-                            }
-                        }
-
-                        GUIButton btn = new GUIButton(new RectTransform(new Vector2(1f, 0.1f), children2[0].RectTransform, Anchor.TopLeft, Pivot.TopLeft, null), "BaroVoices TTS", Alignment.Center, "GUIButton", null);
-                        btn.OnClicked = (b, userdata) =>
-                        {
-                            try
-                            {
-                                ToggleMenu();
-                            }
-                            catch (Exception ex)
-                            {
-                                LuaCsLogger.LogError("[BaroVoices TTS] Click error: " + ex.Message);
-                            }
-                            return true;
-                        };
+                        innerFrame = frame;
+                        break;
                     }
                 }
+                if (innerFrame == null) return;
+
+                GUILayoutGroup buttonContainer = null;
+                foreach (GUIComponent child in innerFrame.Children)
+                {
+                    if (child is GUILayoutGroup layoutGroup)
+                    {
+                        buttonContainer = layoutGroup;
+                        break;
+                    }
+                }
+                if (buttonContainer == null) return;
+
+                foreach (GUIComponent existing in buttonContainer.Children)
+                {
+                    if (existing is GUIButton existingBtn && existingBtn.Text == "BaroVoices TTS")
+                    {
+                        return;
+                    }
+                }
+
+                GUIButton btn = new GUIButton(new RectTransform(new Vector2(1f, 0.1f), buttonContainer.RectTransform), "BaroVoices TTS", Alignment.Center, "GUIButton");
+                btn.OnClicked = (b, userdata) =>
+                {
+                    try
+                    {
+                        ToggleMenu();
+                    }
+                    catch (Exception ex)
+                    {
+                        LuaCsLogger.LogError("[BaroVoices TTS] Click error: " + ex.Message);
+                    }
+                    return true;
+                };
+
+                try
+                {
+                    var textBlocks = new List<GUITextBlock>();
+                    foreach (GUIComponent c in buttonContainer.Children)
+                    {
+                        if (c is GUIButton gb && gb.TextBlock != null) textBlocks.Add(gb.TextBlock);
+                    }
+                    if (textBlocks.Count > 0)
+                    {
+                        GUITextBlock.AutoScaleAndNormalize(textBlocks);
+                    }
+                    int minHeight = Math.Max(innerFrame.RectTransform.MinSize.Y, (int)(buttonContainer.CountChildren * 52 * GUI.Scale));
+                    innerFrame.RectTransform.MinSize = new Point(innerFrame.RectTransform.MinSize.X, minHeight);
+                }
+                catch { }
             }
             else
             {
@@ -1469,26 +1817,9 @@ public static class TTSModMenu
 
             TTSManager.Log("[BaroVoices TTS] ToggleMenu: Initializing Vocal Terminal...");
 
-            bool isRussian = false;
-            bool isChinese = false;
-            try
-            {
-                var settingsProp = typeof(GameMain).Assembly.GetType("Barotrauma.GameSettings")?.GetProperty("CurrentConfig");
-                if (settingsProp != null)
-                {
-                    var config = settingsProp.GetValue(null);
-                    var lang = config?.GetType().GetProperty("Language")?.GetValue(config) ?? config?.GetType().GetField("Language")?.GetValue(config);
-                    if (lang != null)
-                    {
-                        string langStr = lang.ToString().ToLower();
-                        if (langStr.Contains("ru")) isRussian = true;
-                        if (langStr.Contains("chinese") || langStr.Contains("zh")) isChinese = true;
-                    }
-                }
-            }
-            catch { }
-            TTSManager.IsRussianLanguage = isRussian;
-            TTSManager.IsChineseLanguage = isChinese;
+            TTSManager.DetectGameLanguage();
+            bool isRussian = TTSManager.IsRussianLanguage;
+            bool isChinese = TTSManager.IsChineseLanguage;
 
             // Draft copy of settings for Cancel / Apply workflow
             int draftGlobalVolume = TTSManager.GlobalVolume;
@@ -1498,6 +1829,7 @@ public static class TTSModMenu
             bool draftEnableBotTTS = TTSManager.EnableBotTTS;
             bool draftEnableVoiceQueue = TTSManager.EnableVoiceQueue;
             bool draftEnableSuitMuffle = TTSManager.EnableSuitMuffle;
+            bool draftEnableRoomMuffle = TTSManager.EnableRoomMuffle;
             bool draftEnableRadioFilter = TTSManager.EnableRadioFilter;
             string draftTTSEngine = TTSManager.TTSEngine;
             int draftSampleRate = TTSManager.SampleRate;
@@ -1553,17 +1885,16 @@ public static class TTSModMenu
             var posterCard = new GUIFrame(new RectTransform(new Vector2(1f, 0.36f), leftCol.RectTransform), style: "InnerFrame");
             try
             {
-                string posterPath = GetModPath("BaroVoices TTS.png");
-                if (File.Exists(posterPath))
+                var posterSprite = GetOrCreatePosterSprite(GetModPath("BaroVoices TTS.png"));
+                if (posterSprite != null)
                 {
-                    var posterSprite = new Sprite(posterPath, Vector2.Zero);
                     var posterImg = new GUIImage(new RectTransform(new Vector2(0.94f, 0.94f), posterCard.RectTransform, Anchor.Center), posterSprite, scaleToFit: true);
                     posterImg.CanBeFocused = false;
                 }
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.4 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.5 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
@@ -1903,14 +2234,17 @@ public static class TTSModMenu
                     {
                         try
                         {
-                            var playSprite = new Sprite(iconAtlasPath, new Rectangle(384, 0, 64, 64));
-                            var playImg = new GUIImage(new RectTransform(new Vector2(0.55f, 0.55f), quickPrevBtn.RectTransform, Anchor.Center), playSprite, scaleToFit: true)
+                            var playSprite = GetOrCreatePlaySprite(iconAtlasPath);
+                            if (playSprite != null)
                             {
-                                CanBeFocused = false
-                            };
-                            playImg.Color = vDef.Engine == "piper" ? new Color(130, 210, 255) : new Color(255, 185, 100);
-                            playImg.HoverColor = Color.White;
-                            playImg.SelectedColor = Color.White;
+                                var playImg = new GUIImage(new RectTransform(new Vector2(0.55f, 0.55f), quickPrevBtn.RectTransform, Anchor.Center), playSprite, scaleToFit: true)
+                                {
+                                    CanBeFocused = false
+                                };
+                                playImg.Color = vDef.Engine == "piper" ? new Color(130, 210, 255) : new Color(255, 185, 100);
+                                playImg.HoverColor = Color.White;
+                                playImg.SelectedColor = Color.White;
+                            }
                         }
                         catch { }
                     }
@@ -1959,7 +2293,7 @@ public static class TTSModMenu
                     }
                     string v = string.IsNullOrEmpty(draftVoiceName) ? "baya" : draftVoiceName;
                     string luaCmd = $"if SendMyVoiceSettings then SendMyVoiceSettings({TTSManager.MyPitch}, {draftMySpeed}, \"{v}\", \"{draftTTSEngine}\") end";
-                    try { GameMain.LuaCs.Lua?.DoString(luaCmd); } catch { }
+                    try { LuaCsSetup.Instance?.Lua?.DoString(luaCmd); } catch { }
                     syncBtn.Text = TTSManager.GetLoc("СИНХРОНИЗИРОВАНО", "已同步", "SYNCED");
                     return true;
                 };
@@ -1994,6 +2328,12 @@ public static class TTSModMenu
 
                     foreach (var name in names)
                     {
+                        // Пропуск заблокированных ботов!
+                        if (TTSManager.BotVoices.TryGetValue(name, out var exAssign) && exAssign != null && exAssign.IsLocked)
+                        {
+                            continue;
+                        }
+
                         var cb = crew.Find(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
                         bool isFem = cb != null ? TTSManager.IsFemaleCharacter(cb) : (TTSManager.BotVoices.TryGetValue(name, out var ex) && ex.VoiceId != null && (ex.VoiceId == "baya" || ex.VoiceId == "kseniya" || ex.VoiceId == "xenia"));
                         string chosenVoice = isFem ? femaleSilero[rnd.Next(femaleSilero.Length)] : maleSilero[rnd.Next(maleSilero.Length)];
@@ -2003,9 +2343,11 @@ public static class TTSModMenu
                             BotName = name,
                             VoiceId = chosenVoice,
                             Engine = "silero",
-                            Speed = 0
+                            Speed = 0,
+                            IsLocked = false
                         };
                     }
+                    TTSManager.SaveBotVoices();
                     showBotsTab();
                     return true;
                 };
@@ -2015,7 +2357,19 @@ public static class TTSModMenu
                 resetAllBotsBtn.TextColor = Color.Salmon;
                 resetAllBotsBtn.OnClicked = (b, ud) =>
                 {
-                    TTSManager.BotVoices.Clear();
+                    var toRemove = new List<string>();
+                    foreach (var kvp in TTSManager.BotVoices)
+                    {
+                        if (kvp.Value == null || !kvp.Value.IsLocked)
+                        {
+                            toRemove.Add(kvp.Key);
+                        }
+                    }
+                    foreach (var k in toRemove)
+                    {
+                        TTSManager.BotVoices.Remove(k);
+                    }
+                    TTSManager.SaveBotVoices();
                     showBotsTab();
                     return true;
                 };
@@ -2095,14 +2449,14 @@ public static class TTSModMenu
                         string statusTag = liveBot != null ? "● " : "○ ";
                         string botTitle = $"{statusTag}{botName} {genderTag}";
 
-                        new GUITextBlock(new RectTransform(new Vector2(0.32f, 1f), rowLayout.RectTransform), botTitle, textAlignment: Alignment.CenterLeft)
+                        new GUITextBlock(new RectTransform(new Vector2(0.30f, 1f), rowLayout.RectTransform), botTitle, textAlignment: Alignment.CenterLeft)
                         {
                             TextColor = liveBot != null ? new Color(130, 230, 200) : Color.LightGray,
                             ToolTip = liveBot != null ? TTSManager.GetLoc("Активный бот на подлодке", "本局在线船员", "Active crew bot on submarine") : TTSManager.GetLoc("Сохраненный бот", "已保存配置", "Saved bot configuration")
                         };
 
                         // Stepper: < [ Voice Name ] >
-                        var stepperGroup = new GUILayoutGroup(new RectTransform(new Vector2(0.48f, 1f), rowLayout.RectTransform), isHorizontal: true)
+                        var stepperGroup = new GUILayoutGroup(new RectTransform(new Vector2(0.44f, 1f), rowLayout.RectTransform), isHorizontal: true)
                         {
                             RelativeSpacing = 0.02f
                         };
@@ -2112,7 +2466,7 @@ public static class TTSModMenu
                         if (curIdx < 0) curIdx = 0;
 
                         var prevVoiceBtn = new GUIButton(new RectTransform(new Vector2(0.14f, 1f), stepperGroup.RectTransform), "<", Alignment.Center, "GUIButton");
-                        
+
                         VoiceDef currentDef = voiceList[curIdx];
                         string curVoiceName = currentDef.GetName();
                         string curEngineTag = currentDef.Engine == "piper" ? "Piper" : "Silero";
@@ -2132,6 +2486,7 @@ public static class TTSModMenu
                             capturedAssign.VoiceId = newDef.Id;
                             capturedAssign.Engine = newDef.Engine;
                             TTSManager.BotVoices[botName] = capturedAssign;
+                            TTSManager.SaveBotVoices(); // Автосохранение при смене голоса
 
                             voiceNameBtn.Text = $"{newDef.GetName()} [{(newDef.Engine == "piper" ? "Piper" : "Silero")}]";
                             voiceNameBtn.TextColor = newDef.Engine == "piper" ? new Color(140, 220, 255) : new Color(255, 205, 120);
@@ -2142,21 +2497,24 @@ public static class TTSModMenu
                         voiceNameBtn.OnClicked = (b, ud) => { updateVoiceAction(1); return true; };
 
                         // Quick Preview Button [ ▶ ]
-                        var prevBtn = new GUIButton(new RectTransform(new Vector2(0.12f, 1f), rowLayout.RectTransform), "", Alignment.Center, "GUIButton");
+                        var prevBtn = new GUIButton(new RectTransform(new Vector2(0.10f, 1f), rowLayout.RectTransform), "", Alignment.Center, "GUIButton");
                         prevBtn.ToolTip = TTSManager.GetLoc("Прослушать голос этого бота", "试听此AI船员的声音", "Preview this bot's voice");
 
                         if (hasIcons)
                         {
                             try
                             {
-                                var playSprite = new Sprite(iconAtlasPath, new Rectangle(384, 0, 64, 64));
-                                var playImg = new GUIImage(new RectTransform(new Vector2(0.55f, 0.55f), prevBtn.RectTransform, Anchor.Center), playSprite, scaleToFit: true)
+                                var playSprite = GetOrCreatePlaySprite(iconAtlasPath);
+                                if (playSprite != null)
                                 {
-                                    CanBeFocused = false
-                                };
-                                playImg.Color = new Color(255, 205, 120);
-                                playImg.HoverColor = Color.White;
-                                playImg.SelectedColor = Color.White;
+                                    var playImg = new GUIImage(new RectTransform(new Vector2(0.55f, 0.55f), prevBtn.RectTransform, Anchor.Center), playSprite, scaleToFit: true)
+                                    {
+                                        CanBeFocused = false
+                                    };
+                                    playImg.Color = new Color(255, 205, 120);
+                                    playImg.HoverColor = Color.White;
+                                    playImg.SelectedColor = Color.White;
+                                }
                             }
                             catch { }
                         }
@@ -2169,10 +2527,26 @@ public static class TTSModMenu
                         prevBtn.OnClicked = (b, ud) =>
                         {
                             var curV = voiceList.Find(v => v.Id == capturedAssign.VoiceId && v.Engine == capturedAssign.Engine) ?? voiceList[capturedIdx];
-                            string sample = curV.Lang == "ru" 
-                                ? $"{botName} на связи, указания приняты." 
+                            string sample = curV.Lang == "ru"
+                                ? $"{botName} на связи, указания приняты."
                                 : (curV.Lang == "zh" ? $"{botName} 收到，等待指令。" : $"{botName} here, standing by.");
                             TTSManager.PreviewVoice(sample, curV.Id, capturedAssign.Speed, curV.Engine);
+                            return true;
+                        };
+
+                        // Lock Button [ 🔒 / 🔓 ]
+                        var lockBtn = new GUIButton(new RectTransform(new Vector2(0.08f, 1f), rowLayout.RectTransform), capturedAssign.IsLocked ? "🔒" : "🔓", Alignment.Center, "GUIButton");
+                        lockBtn.TextColor = capturedAssign.IsLocked ? new Color(255, 215, 0) : Color.Gray;
+                        lockBtn.ToolTip = capturedAssign.IsLocked
+                            ? TTSManager.GetLoc("Голос зафиксирован (защищен от сброса и случайного изменения). Нажмите, чтобы разблокировать.", "音色已锁定（受保护不受重置影响）。点击解锁。", "Voice is locked (protected from reset). Click to unlock.")
+                            : TTSManager.GetLoc("Голос не зафиксирован. Нажмите, чтобы закрепить голос за ботом.", "音色未锁定。点击锁定保护该船员音色。", "Voice is unlocked. Click to lock and protect this bot's voice.");
+
+                        lockBtn.OnClicked = (b, ud) =>
+                        {
+                            capturedAssign.IsLocked = !capturedAssign.IsLocked;
+                            TTSManager.BotVoices[botName] = capturedAssign;
+                            TTSManager.SaveBotVoices();
+                            showBotsTab();
                             return true;
                         };
 
@@ -2182,7 +2556,13 @@ public static class TTSModMenu
                         resetSingleBtn.ToolTip = TTSManager.GetLoc("Удалить или сбросить настройки этого бота", "重置或删除该船员配置", "Reset or remove this bot's config");
                         resetSingleBtn.OnClicked = (b, ud) =>
                         {
+                            if (capturedAssign.IsLocked)
+                            {
+                                // Защита заблокированного бота от случайного сброса
+                                return true;
+                            }
                             TTSManager.BotVoices.Remove(botName);
+                            TTSManager.SaveBotVoices();
                             showBotsTab();
                             return true;
                         };
@@ -2270,11 +2650,18 @@ public static class TTSModMenu
                 var muffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Глушить в скафандрах и под водой", "潜水服/全密闭头盔/水下发闷音效", "Muffle in Suits / Underwater"))
                 {
                     Selected = draftEnableSuitMuffle,
-                    ToolTip = TTSManager.GetLoc("Приглушает голос персонажа, если надет скафандр, закрытый шлем или он под водой.", "在水下、密闭潜水头盔内及跨舱室隔离门时呈现发闷的真实音效。", "Realistically muffles speech inside closed helmets, suits, or underwater.")
+                    ToolTip = TTSManager.GetLoc("Приглушает голос персонажа, если надет скафандр, закрытый шлем или он под водой.", "在水下、密闭潜水头盔内呈现发闷的真实音效。", "Realistically muffles speech inside closed helmets, suits, or underwater.")
                 };
                 muffleBox.OnSelected = (tb) => { draftEnableSuitMuffle = tb.Selected; return true; };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.40f), layout.RectTransform),
+                var roomMuffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Глушить голос за стенами (другие отсеки)", "隔墙/跨舱室发闷音效", "Muffle Through Walls / Other Rooms"))
+                {
+                    Selected = draftEnableRoomMuffle,
+                    ToolTip = TTSManager.GetLoc("Приглушает локальный голос через стены и закрытые двери. Отключите, чтобы чётко слышать экипаж через переборки.", "当角色处于不同舱室且隔门关闭时发闷。关闭此项可隔墙清晰听见船员语音。", "Muffles local voices through walls and closed doors. Disable to clearly hear crew speaking from adjacent rooms.")
+                };
+                roomMuffleBox.OnSelected = (tb) => { draftEnableRoomMuffle = tb.Selected; return true; };
+
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.28f), layout.RectTransform),
                     TTSManager.GetLoc(
                         "Информация:\nМод поддерживает водолазные шлемы и костюмы из сторонних модов (Barotraumatic, Tidebreakers и др.). Отключите эти пункты, если хотите чистый звук без эффектов.",
                         "说明：\n本模组全面兼容各类潜水服模组。如果您需要无滤镜的原声清晰语音，可关闭以上两个开关。",
@@ -2480,11 +2867,14 @@ public static class TTSModMenu
                 {
                     try
                     {
-                        var sprite = new Sprite(iconAtlasPath, srcRect);
-                        var iconImg = new GUIImage(new RectTransform(new Vector2(0.65f, 0.65f), tabBtn.RectTransform, Anchor.Center), sprite, scaleToFit: true);
-                        iconImg.Color = new Color(180, 230, 220, 255);
-                        iconImg.HoverColor = new Color(240, 255, 250, 255);
-                        iconImg.SelectedColor = Color.White;
+                        var sprite = GetOrCreateTabSprite(index, iconAtlasPath, srcRect);
+                        if (sprite != null)
+                        {
+                            var iconImg = new GUIImage(new RectTransform(new Vector2(0.65f, 0.65f), tabBtn.RectTransform, Anchor.Center), sprite, scaleToFit: true);
+                            iconImg.Color = new Color(180, 230, 220, 255);
+                            iconImg.HoverColor = new Color(240, 255, 250, 255);
+                            iconImg.SelectedColor = Color.White;
+                        }
                     }
                     catch { }
                 }
@@ -2543,6 +2933,7 @@ public static class TTSModMenu
                 draftEnableBotTTS = true;
                 draftEnableVoiceQueue = true;
                 draftEnableSuitMuffle = true;
+                draftEnableRoomMuffle = true;
                 draftEnableRadioFilter = true;
                 draftTTSEngine = "silero";
                 draftSampleRate = 24000;
@@ -2564,6 +2955,7 @@ public static class TTSModMenu
                     TTSManager.EnableBotTTS = draftEnableBotTTS;
                     TTSManager.EnableVoiceQueue = draftEnableVoiceQueue;
                     TTSManager.EnableSuitMuffle = draftEnableSuitMuffle;
+                    TTSManager.EnableRoomMuffle = draftEnableRoomMuffle;
                     TTSManager.EnableRadioFilter = draftEnableRadioFilter;
                     TTSManager.TTSEngine = draftTTSEngine;
                     TTSManager.SampleRate = draftSampleRate;
@@ -2576,7 +2968,7 @@ public static class TTSModMenu
                     {
                         string v = string.IsNullOrEmpty(TTSManager.VoiceName) ? "baya" : TTSManager.VoiceName;
                         string luaCmd = $"if SendMyVoiceSettings then SendMyVoiceSettings({TTSManager.MyPitch}, {TTSManager.MySpeed}, \"{v}\", \"{TTSManager.TTSEngine}\") end";
-                        try { GameMain.LuaCs.Lua?.DoString(luaCmd); } catch { }
+                        try { LuaCsSetup.Instance?.Lua?.DoString(luaCmd); } catch { }
                     }
 
                     try

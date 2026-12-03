@@ -13,6 +13,7 @@ import torchaudio.functional as F
 import requests
 import wave
 import ssl
+import threading
 
 try:
     if hasattr(sys.stdout, 'reconfigure'):
@@ -31,12 +32,26 @@ except Exception:
     pass
 
 FastChinesePhonemizer = None
+
+def normalize_chinese_text(text: str) -> str:
+    if not text or not text.strip():
+        return "..."
+    digit_map = {
+        '0': '零', '1': '一', '2': '二', '3': '三', '4': '四',
+        '5': '五', '6': '六', '7': '七', '8': '八', '9': '九'
+    }
+    for d, c in digit_map.items():
+        text = text.replace(d, c)
+    text = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', text)
+    return text.strip() or "..."
+
 try:
     import pypinyin
     from piper.phonemize_chinese import PHONEME_TO_ID, _normalize_g2pw_syllable, _split_initial_final_tone
 
     class FastChinesePhonemizer:
         def phonemize(self, text: str):
+            text = normalize_chinese_text(text)
             pinyin_list = pypinyin.pinyin(text, style=pypinyin.Style.TONE3, neutral_tone_with_five=True)
             sentence_phonemes = []
             for item in pinyin_list:
@@ -55,6 +70,9 @@ try:
                 for sym in (ini_p, fin_p, tone):
                     if sym and sym in PHONEME_TO_ID:
                         sentence_phonemes.append(sym)
+            # Sentinel guard against empty phonemes on Latin commands, punctuation or digits:
+            if not sentence_phonemes:
+                sentence_phonemes = ['a', '1']
             return [sentence_phonemes]
 except Exception:
     pass
@@ -90,6 +108,9 @@ model_en = None
 device = None
 executor = None
 piper_models = {}
+piper_lock = threading.Lock()
+silero_lock = threading.Lock()
+cache_write_count = 0
 sample_rate = 24000
 try:
     import piper
@@ -248,11 +269,19 @@ def initialize_server():
         print(f"Внимание: piper-tts не загружен ({pe}). Будет инициализирован по требованию." if is_ru else f"Warning: piper-tts not loaded ({pe}). Will init on demand.")
 
 class RequestHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Silence repetitive /voices health-check polling spam
+        if args and isinstance(args[0], str) and "GET /voices" in args[0]:
+            return
+        super().log_message(format, *args)
+
     def do_GET(self):
+        payload = json.dumps({"status": "ok"}).encode('utf-8')
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
-        self.wfile.write(json.dumps({"status": "ok"}).encode('utf-8'))
+        self.wfile.write(payload)
 
     def _generate_audio(self, text, speaker, req_sample_rate, boost, msg_type, distance, rate=0, engine='silero', radio_filter=True):
         inference_ctx = torch.inference_mode if hasattr(torch, 'inference_mode') else torch.no_grad
@@ -391,28 +420,29 @@ class RequestHandler(BaseHTTPRequestHandler):
                         download_piper_file(onnx_url, onnx_path, expected_min_size=1000000)
                         
                     global piper_models
-                    if model_name not in piper_models:
-                        v = PiperVoice.load(onnx_path, config_path=json_path)
-                        if hasattr(v, "config") and getattr(v.config, "phoneme_type", None) == PhonemeType.PINYIN and FastChinesePhonemizer is not None:
-                            v._chinese_phonemizer = FastChinesePhonemizer()
-                        piper_models[model_name] = v
-                    
-                    voice = piper_models[model_name]
-                    
-                    wav_io = io.BytesIO()
-                    with wave.open(wav_io, 'wb') as wav_file:
-                        from piper.config import SynthesisConfig
-                        syn_kwargs = {}
-                        if speaker_id is not None:
-                            syn_kwargs["speaker_id"] = speaker_id
-                        if length_scale != 1.0:
-                            syn_kwargs["length_scale"] = length_scale
-                            
-                        if syn_kwargs:
-                            syn_config = SynthesisConfig(**syn_kwargs)
-                            voice.synthesize_wav(text, wav_file, syn_config=syn_config)
-                        else:
-                            voice.synthesize_wav(text, wav_file)
+                    with piper_lock:
+                        if model_name not in piper_models:
+                            v = PiperVoice.load(onnx_path, config_path=json_path)
+                            if hasattr(v, "config") and getattr(v.config, "phoneme_type", None) == PhonemeType.PINYIN and FastChinesePhonemizer is not None:
+                                v._chinese_phonemizer = FastChinesePhonemizer()
+                            piper_models[model_name] = v
+                        
+                        voice = piper_models[model_name]
+                        
+                        wav_io = io.BytesIO()
+                        with wave.open(wav_io, 'wb') as wav_file:
+                            from piper.config import SynthesisConfig
+                            syn_kwargs = {}
+                            if speaker_id is not None:
+                                syn_kwargs["speaker_id"] = speaker_id
+                            if length_scale != 1.0:
+                                syn_kwargs["length_scale"] = length_scale
+                                
+                            if syn_kwargs:
+                                syn_config = SynthesisConfig(**syn_kwargs)
+                                voice.synthesize_wav(text, wav_file, syn_config=syn_config)
+                            else:
+                                voice.synthesize_wav(text, wav_file)
                     
                     wav_io.seek(0)
                     audio_np, orig_sr = sf.read(wav_io)
@@ -428,17 +458,44 @@ class RequestHandler(BaseHTTPRequestHandler):
                     actual_engine = "piper"
                     
                 except Exception as e:
-                    print(f"Ошибка генерации Piper: {e}. Переключение на Silero." if is_ru else f"Piper generation error: {e}. Falling back to Silero.")
+                    print(f"Ошибка генерации Piper: {e}. Переключение на резервный голос." if is_ru else f"Piper generation error: {e}. Falling back to backup voice.")
                     fallback_triggered = True
                     fallback_reason = str(e)
-                    actual_engine = "silero"
-                    fb_spk = "aidar" if has_cyrillic else "en_0"
-                    if active_speaker in ["baya", "aidar", "kseniya", "xenia", "eugene", "en_0", "en_13", "en_15", "en_22"]:
-                        fb_spk = active_speaker
-                    audio = active_model.apply_tts(text=text, speaker=fb_spk, sample_rate=req_sample_rate)
+                    if has_chinese or "zh" in active_speaker:
+                        # Безопасный откат для китайского языка: модель Huayan с питч-шифтом вместо несовместимого Silero en_0
+                        try:
+                            huayan_onnx, huayan_json = ensure_piper_model("zh_CN-huayan-medium", piper_dir)
+                            with piper_lock:
+                                if "zh_CN-huayan-medium" not in piper_models:
+                                    piper_models["zh_CN-huayan-medium"] = PiperVoice.load(huayan_onnx, config_path=huayan_json)
+                                fb_voice = piper_models["zh_CN-huayan-medium"]
+                                wav_io_fb = io.BytesIO()
+                                with wave.open(wav_io_fb, 'wb') as wav_file_fb:
+                                    fb_voice.synthesize_wav(text, wav_file_fb)
+                            wav_io_fb.seek(0)
+                            audio_np_fb, orig_sr_fb = sf.read(wav_io_fb)
+                            audio = torch.from_numpy(audio_np_fb).float()
+                            if "xiao_ya" in active_speaker or "chaowen" in active_speaker:
+                                audio = F.pitch_shift(audio.unsqueeze(0), orig_sr_fb, n_steps=5.0).squeeze(0)
+                            if orig_sr_fb != req_sample_rate:
+                                audio = F.resample(audio, orig_sr_fb, req_sample_rate)
+                            audio = audio.squeeze(0) if audio.dim() > 1 else audio
+                            actual_engine = "piper_fallback"
+                        except Exception as fb_err:
+                            print(f"Ошибка резервного синтеза Huayan: {fb_err}" if is_ru else f"Fallback Huayan error: {fb_err}")
+                            actual_engine = "silero"
+                            audio = torch.zeros(int(req_sample_rate * 0.5))
+                    else:
+                        actual_engine = "silero"
+                        fb_spk = "aidar" if has_cyrillic else "en_0"
+                        if active_speaker in ["baya", "aidar", "kseniya", "xenia", "eugene", "en_0", "en_13", "en_15", "en_22"]:
+                            fb_spk = active_speaker
+                        with silero_lock:
+                            audio = active_model.apply_tts(text=text, speaker=fb_spk, sample_rate=req_sample_rate)
             else:
                 actual_engine = "silero"
-                audio = active_model.apply_tts(text=text, speaker=active_speaker, sample_rate=req_sample_rate)
+                with silero_lock:
+                    audio = active_model.apply_tts(text=text, speaker=active_speaker, sample_rate=req_sample_rate)
                 
             # Trim trailing silence/sighs from Piper/Silero
             threshold = 0.005
@@ -459,17 +516,20 @@ class RequestHandler(BaseHTTPRequestHandler):
             audio_to_save = audio.detach().cpu()
             torch.save(audio_to_save, cache_path)
             
-            try:
-                cache_files = [os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith('.pt')]
-                if len(cache_files) > 500:
-                    cache_files.sort(key=os.path.getmtime)
-                    for f in cache_files[:-500]:
-                        try:
-                            os.remove(f)
-                        except:
-                            pass
-            except:
-                pass
+            global cache_write_count
+            cache_write_count += 1
+            if cache_write_count % 25 == 0:
+                try:
+                    cache_files = [os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith('.pt')]
+                    if len(cache_files) > 500:
+                        cache_files.sort(key=os.path.getmtime)
+                        for f in cache_files[:-500]:
+                            try:
+                                os.remove(f)
+                            except:
+                                pass
+                except:
+                    pass
         
         if boost != 1.0:
             audio = audio * boost
@@ -496,7 +556,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             noise = torch.randn_like(audio) * noise_level
             audio = audio + noise
             audio = torch.clamp(audio, -1.0, 1.0)
-        playback_rate = int(req_sample_rate * (1.0 + (rate * 0.03)))
+        rate = max(-15, min(15, rate))
+        playback_rate = max(4000, int(req_sample_rate * (1.0 + (rate * 0.03))))
         
         silence_pad = torch.zeros(int(req_sample_rate * 0.1), device=audio.device)
         audio = torch.cat([audio, silence_pad])
@@ -531,22 +592,24 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
             
         text = text.strip()
-        if text[-1] not in ['.', '!', '?', ',', ':', ';', '…', '"', "'"]:
+        if text[-1] not in ['.', '!', '?', ',', ':', ';', '…', '"', "'", '。', '！', '？', '，', '：', '；', '”', '’', '）', ')']:
             text += '.'
             
         try:
             future = executor.submit(self._generate_audio, text, speaker, req_sample_rate, boost, msg_type, distance, rate, engine, radio_filter)
             buffer, fallback_triggered, fallback_reason, actual_engine = future.result()
+            payload = buffer.read()
             
             self.send_response(200)
             self.send_header('Content-type', 'audio/ogg')
+            self.send_header('Content-Length', str(len(payload)))
             self.send_header('X-TTS-Engine', str(actual_engine))
             self.send_header('X-TTS-Fallback', 'true' if fallback_triggered else 'false')
             if fallback_triggered and fallback_reason:
                 clean_reason = re.sub(r'[\r\n]+', ' ', str(fallback_reason))[:120]
                 self.send_header('X-TTS-Fallback-Reason', clean_reason.encode('ascii', 'replace').decode('ascii'))
             self.end_headers()
-            self.wfile.write(buffer.read())
+            self.wfile.write(payload)
         except Exception as e:
             print(f"Ошибка генерации: {e}" if is_ru else f"Generation error: {e}")
             self.send_response(500)

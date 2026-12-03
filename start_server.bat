@@ -131,7 +131,7 @@ if defined SAVED_VENV (
 "%PYTHON_EXE%" -c "import piper, requests, soundfile" 2>nul
 if %errorlevel% neq 0 (
     echo [TTS] Проверка пакетов: установка piper-tts, requests, soundfile...
-    "%PYTHON_EXE%" -m pip install piper-tts requests soundfile
+    "%PYTHON_EXE%" -m pip install piper-tts requests soundfile "pypinyin>=0.50.0"
 )
 "%PYTHON_EXE%" Server\silero_server.py %LANG% %DEVICE_ARG%
 if %errorlevel% neq 0 pause
@@ -195,7 +195,7 @@ uv pip install --python "%VENV_DIR%" torch torchaudio --index-url https://downlo
 goto dl_done
 
 :dl_done
-uv pip install --python "%VENV_DIR%" soundfile flask omegaconf piper-tts requests g2pw unicode_rbnf sentence_stream
+uv pip install --python "%VENV_DIR%" soundfile flask omegaconf piper-tts requests g2pw unicode_rbnf sentence_stream "pypinyin>=0.50.0"
 
 echo.
 echo ==============================================

@@ -49,8 +49,14 @@ Hook.Patch("Barotrauma.ChatBox", "AddMessage", function(instance, ptable)
     local chatMsg = ptable["message"]
     if not chatMsg then return end
     
-    local text = chatMsg.Text
-    local character = chatMsg.Sender
+    local text = chatMsg.TranslatedText
+    if not text or text == "" then
+        text = chatMsg.Text
+    end
+    local character = chatMsg.SenderCharacter
+    if not character and chatMsg.Sender and LuaUserData and LuaUserData.IsTargetType and LuaUserData.IsTargetType(chatMsg.Sender, "Barotrauma.Character") then
+        character = chatMsg.Sender
+    end
     
     if not text or text == "" then return end
     
@@ -66,8 +72,25 @@ Hook.Patch("Barotrauma.ChatBox", "AddMessage", function(instance, ptable)
     -- Exclude mod announcements and system messages
     if string.find(text, "BaroVoices") or string.sub(text, 1, 4) == "[TTS" then return end
     
-    local msgTypeStr = tostring(chatMsg.Type)
-    if msgTypeStr == "Server" or msgTypeStr == "MessageBox" or msgTypeStr == "Console" or msgTypeStr == "ServerMessageBox" then return end
+    local msgTypeMap = {
+        ["0"] = "Default",
+        ["1"] = "Error",
+        ["2"] = "Dead",
+        ["3"] = "Server",
+        ["4"] = "Radio",
+        ["5"] = "Private",
+        ["6"] = "Console",
+        ["7"] = "MessageBox",
+        ["8"] = "Order",
+        ["9"] = "ServerLog",
+        ["10"] = "ServerMessageBox",
+        ["11"] = "ServerMessageBoxInGame",
+        ["12"] = "Team",
+        ["13"] = "BlockedBySpamFilter"
+    }
+    local rawTypeStr = tostring(chatMsg.Type)
+    local msgTypeStr = msgTypeMap[rawTypeStr] or rawTypeStr
+    if msgTypeStr == "Server" or msgTypeStr == "MessageBox" or msgTypeStr == "Console" or msgTypeStr == "ServerMessageBox" or msgTypeStr == "ServerMessageBoxInGame" or msgTypeStr == "Error" or msgTypeStr == "Dead" or msgTypeStr == "ServerLog" or msgTypeStr == "BlockedBySpamFilter" then return end
     
     if character and CustomVoices[character.ID] then
         if ttsManager.SpeakWithCustom then
