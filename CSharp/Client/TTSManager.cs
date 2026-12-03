@@ -1894,7 +1894,7 @@ public static class TTSModMenu
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.5 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.6 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
