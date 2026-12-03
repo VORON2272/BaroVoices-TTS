@@ -1491,6 +1491,8 @@ public static class TTSModMenu
 
     private static Sprite cachedPosterSprite;
     private static Sprite cachedPlaySprite;
+    private static Sprite cachedLockedSprite;
+    private static Sprite cachedUnlockedSprite;
     private static readonly Sprite[] cachedTabSprites = new Sprite[7];
 
     private static Sprite GetOrCreatePosterSprite(string posterPath)
@@ -1511,6 +1513,23 @@ public static class TTSModMenu
         return cachedPlaySprite;
     }
 
+    private static Sprite GetOrCreateLockSprite(string iconAtlasPath, bool isLocked)
+    {
+        if (!File.Exists(iconAtlasPath)) return null;
+        if (isLocked)
+        {
+            if (cachedLockedSprite == null)
+                cachedLockedSprite = new Sprite(iconAtlasPath, new Rectangle(512, 0, 64, 64), null, 0f);
+            return cachedLockedSprite;
+        }
+        else
+        {
+            if (cachedUnlockedSprite == null)
+                cachedUnlockedSprite = new Sprite(iconAtlasPath, new Rectangle(576, 0, 64, 64), null, 0f);
+            return cachedUnlockedSprite;
+        }
+    }
+
     private static Sprite GetOrCreateTabSprite(int index, string iconAtlasPath, Rectangle srcRect)
     {
         if (index >= 0 && index < cachedTabSprites.Length && cachedTabSprites[index] == null && File.Exists(iconAtlasPath))
@@ -1526,6 +1545,10 @@ public static class TTSModMenu
         cachedPosterSprite = null;
         try { cachedPlaySprite?.Remove(); } catch { }
         cachedPlaySprite = null;
+        try { cachedLockedSprite?.Remove(); } catch { }
+        cachedLockedSprite = null;
+        try { cachedUnlockedSprite?.Remove(); } catch { }
+        cachedUnlockedSprite = null;
         for (int i = 0; i < cachedTabSprites.Length; i++)
         {
             try { cachedTabSprites[i]?.Remove(); } catch { }
@@ -2437,9 +2460,9 @@ public static class TTSModMenu
                         var botRow = new GUIFrame(new RectTransform(new Vector2(1f, 0.20f), botListBox.Content.RectTransform), style: "InnerFrame");
                         botRow.Color = liveBot != null ? new Color(20, 35, 38) : new Color(24, 26, 30);
 
-                        var rowLayout = new GUILayoutGroup(new RectTransform(new Vector2(0.98f, 0.90f), botRow.RectTransform, Anchor.Center), isHorizontal: true)
+                        var rowLayout = new GUILayoutGroup(new RectTransform(new Vector2(0.97f, 0.90f), botRow.RectTransform, Anchor.Center), isHorizontal: true)
                         {
-                            RelativeSpacing = 0.015f
+                            RelativeSpacing = 0.012f
                         };
 
                         // Bot Name & Gender & Status
@@ -2449,14 +2472,14 @@ public static class TTSModMenu
                         string statusTag = liveBot != null ? "● " : "○ ";
                         string botTitle = $"{statusTag}{botName} {genderTag}";
 
-                        new GUITextBlock(new RectTransform(new Vector2(0.30f, 1f), rowLayout.RectTransform), botTitle, textAlignment: Alignment.CenterLeft)
+                        new GUITextBlock(new RectTransform(new Vector2(0.29f, 1f), rowLayout.RectTransform), botTitle, textAlignment: Alignment.CenterLeft)
                         {
                             TextColor = liveBot != null ? new Color(130, 230, 200) : Color.LightGray,
                             ToolTip = liveBot != null ? TTSManager.GetLoc("Активный бот на подлодке", "本局在线船员", "Active crew bot on submarine") : TTSManager.GetLoc("Сохраненный бот", "已保存配置", "Saved bot configuration")
                         };
 
                         // Stepper: < [ Voice Name ] >
-                        var stepperGroup = new GUILayoutGroup(new RectTransform(new Vector2(0.44f, 1f), rowLayout.RectTransform), isHorizontal: true)
+                        var stepperGroup = new GUILayoutGroup(new RectTransform(new Vector2(0.42f, 1f), rowLayout.RectTransform), isHorizontal: true)
                         {
                             RelativeSpacing = 0.02f
                         };
@@ -2497,7 +2520,7 @@ public static class TTSModMenu
                         voiceNameBtn.OnClicked = (b, ud) => { updateVoiceAction(1); return true; };
 
                         // Quick Preview Button [ ▶ ]
-                        var prevBtn = new GUIButton(new RectTransform(new Vector2(0.10f, 1f), rowLayout.RectTransform), "", Alignment.Center, "GUIButton");
+                        var prevBtn = new GUIButton(new RectTransform(new Vector2(0.08f, 1f), rowLayout.RectTransform), "", Alignment.Center, "GUIButton");
                         prevBtn.ToolTip = TTSManager.GetLoc("Прослушать голос этого бота", "试听此AI船员的声音", "Preview this bot's voice");
 
                         if (hasIcons)
@@ -2534,12 +2557,28 @@ public static class TTSModMenu
                             return true;
                         };
 
-                        // Lock Button [ 🔒 / 🔓 ]
-                        var lockBtn = new GUIButton(new RectTransform(new Vector2(0.08f, 1f), rowLayout.RectTransform), capturedAssign.IsLocked ? "🔒" : "🔓", Alignment.Center, "GUIButton");
-                        lockBtn.TextColor = capturedAssign.IsLocked ? new Color(255, 215, 0) : Color.Gray;
+                        // Lock Button (Sprite icon with ASCII fallback)
+                        var lockBtn = new GUIButton(new RectTransform(new Vector2(0.08f, 1f), rowLayout.RectTransform), "", Alignment.Center, "GUIButton");
                         lockBtn.ToolTip = capturedAssign.IsLocked
                             ? TTSManager.GetLoc("Голос зафиксирован (защищен от сброса и случайного изменения). Нажмите, чтобы разблокировать.", "音色已锁定（受保护不受重置影响）。点击解锁。", "Voice is locked (protected from reset). Click to unlock.")
                             : TTSManager.GetLoc("Голос не зафиксирован. Нажмите, чтобы закрепить голос за ботом.", "音色未锁定。点击锁定保护该船员音色。", "Voice is unlocked. Click to lock and protect this bot's voice.");
+
+                        var lockSprite = hasIcons ? GetOrCreateLockSprite(iconAtlasPath, capturedAssign.IsLocked) : null;
+                        if (lockSprite != null)
+                        {
+                            var lockImg = new GUIImage(new RectTransform(new Vector2(0.60f, 0.60f), lockBtn.RectTransform, Anchor.Center), lockSprite, scaleToFit: true)
+                            {
+                                CanBeFocused = false
+                            };
+                            lockImg.Color = capturedAssign.IsLocked ? new Color(255, 215, 0) : new Color(170, 185, 185);
+                            lockImg.HoverColor = Color.White;
+                            lockImg.SelectedColor = Color.White;
+                        }
+                        else
+                        {
+                            lockBtn.Text = capturedAssign.IsLocked ? "LOCK" : "OPEN";
+                            lockBtn.TextColor = capturedAssign.IsLocked ? new Color(255, 215, 0) : Color.Gray;
+                        }
 
                         lockBtn.OnClicked = (b, ud) =>
                         {
@@ -2551,7 +2590,7 @@ public static class TTSModMenu
                         };
 
                         // Reset this bot button
-                        var resetSingleBtn = new GUIButton(new RectTransform(new Vector2(0.06f, 1f), rowLayout.RectTransform), "X", Alignment.Center, "GUIButton");
+                        var resetSingleBtn = new GUIButton(new RectTransform(new Vector2(0.07f, 1f), rowLayout.RectTransform), "X", Alignment.Center, "GUIButton");
                         resetSingleBtn.TextColor = Color.Salmon;
                         resetSingleBtn.ToolTip = TTSManager.GetLoc("Удалить или сбросить настройки этого бота", "重置或删除该船员配置", "Reset or remove this bot's config");
                         resetSingleBtn.OnClicked = (b, ud) =>
