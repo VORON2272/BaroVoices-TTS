@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using Barotrauma;
+using Barotrauma.Items.Components;
 using Barotrauma.LuaCs;
 using Barotrauma.Networking;
 using Barotrauma.Sounds;
@@ -40,14 +41,42 @@ public class TTSModPlugin : IAssemblyPlugin
         try 
         {
             harmony = new Harmony("ttsmod.ui");
-            harmony.Patch(
-                original: typeof(GUI).GetMethod("TogglePauseMenu", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null),
-                postfix: new HarmonyMethod(typeof(TTSModMenu).GetMethod("OnTogglePauseMenu", BindingFlags.Public | BindingFlags.Static))
+            var pauseMethod = typeof(GUI).GetMethod("TogglePauseMenu", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
+            if (pauseMethod != null)
+            {
+                harmony.Patch(
+                    original: pauseMethod,
+                    postfix: new HarmonyMethod(typeof(TTSModMenu).GetMethod("OnTogglePauseMenu", BindingFlags.Public | BindingFlags.Static))
+                );
+            }
+            else
+            {
+                TTSManager.HarmonyPatchError = "GUI.TogglePauseMenu not found";
+            }
+
+            var applyDistMethod = typeof(ChatMessage).GetMethod(
+                "ApplyDistanceEffect",
+                BindingFlags.Public | BindingFlags.Static,
+                null,
+                new Type[] { typeof(string), typeof(ChatMessageType), typeof(Character), typeof(Character) },
+                null
             );
+            if (applyDistMethod != null)
+            {
+                harmony.Patch(
+                    original: applyDistMethod,
+                    prefix: new HarmonyMethod(typeof(TTSManager).GetMethod("OnApplyDistanceEffectPrefix", BindingFlags.Public | BindingFlags.Static))
+                );
+            }
+            else
+            {
+                TTSManager.HarmonyPatchError = (TTSManager.HarmonyPatchError ?? "") + " ChatMessage.ApplyDistanceEffect not found";
+            }
         }
         catch (Exception e)
         {
-            LuaCsLogger.LogError("[BaroVoices TTS] Failed to patch GUI.TogglePauseMenu: " + e.Message);
+            TTSManager.HarmonyPatchError = e.Message;
+            TTSManager.WriteLog("ERROR", "[BaroVoices TTS] Harmony PreInitPatching failed: " + e);
         }
     }
     
@@ -77,6 +106,9 @@ public class TTSSettings
     public bool EnableSuitMuffle = true;
     public bool EnableRoomMuffle = true;
     public bool EnableRadioFilter = true;
+    public bool ForceRadioMode = false;
+    public int RadioStaticIntensity = 100;
+    public int RadioEffectiveRange = 0; // 0 = Vanilla / Auto
 }
 
 public class QueuedVoiceAudio
@@ -86,6 +118,8 @@ public class QueuedVoiceAudio
     public int Volume;
     public string MsgType;
     public float Distance;
+    public float? ForcedGarble;
+    public int? StaticIntensityOverride;
 }
 
 public class BotVoiceAssignment
@@ -204,10 +238,31 @@ public static class TTSManager
         new VoiceDef { Id = "zh_chaowen_engineer", Engine = "piper", Lang = "zh", Gender = "female", NameRu = "Чаовэнь - Инженер", NameZh = "超雯 (技师/明朗)", NameEn = "Chaowen (Engineer)", ModelTag = "Piper Custom" },
     };
 
-    private static readonly System.Net.Http.HttpClient httpClient = new System.Net.Http.HttpClient
+    private static readonly System.Net.Http.HttpClient httpClient = CreateHttpClient();
+
+    private static System.Net.Http.HttpClient CreateHttpClient()
     {
-        Timeout = TimeSpan.FromSeconds(60)
-    };
+        try
+        {
+            var handler = new System.Net.Http.HttpClientHandler
+            {
+                UseProxy = false,
+                Proxy = null,
+                AutomaticDecompression = System.Net.DecompressionMethods.None
+            };
+            return new System.Net.Http.HttpClient(handler)
+            {
+                Timeout = TimeSpan.FromSeconds(60)
+            };
+        }
+        catch
+        {
+            return new System.Net.Http.HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(60)
+            };
+        }
+    }
 
     private static readonly ConcurrentDictionary<Character, ConcurrentQueue<QueuedVoiceAudio>> characterVoiceQueues = new ConcurrentDictionary<Character, ConcurrentQueue<QueuedVoiceAudio>>();
     private static readonly ConcurrentQueue<QueuedVoiceAudio> globalVoiceQueue = new ConcurrentQueue<QueuedVoiceAudio>();
@@ -287,6 +342,190 @@ public static class TTSManager
         get => Settings.EnableRadioFilter; 
         set { Settings.EnableRadioFilter = value; SaveSettings(); }
     }
+    public static bool ForceRadioMode
+    {
+        get => Settings.ForceRadioMode;
+        set { Settings.ForceRadioMode = value; SaveSettings(); }
+    }
+    public static int RadioStaticIntensity
+    {
+        get => Settings.RadioStaticIntensity;
+        set { Settings.RadioStaticIntensity = Math.Max(0, Math.Min(200, value)); SaveSettings(); }
+    }
+    public static int RadioEffectiveRange
+    {
+        get => Settings.RadioEffectiveRange;
+        set { Settings.RadioEffectiveRange = Math.Max(0, Math.Min(15000, value)); SaveSettings(); }
+    }
+
+    private sealed class DynamicVoiceSound : Sound
+    {
+        private readonly short[] pcmSamples;
+        private readonly double durationSeconds;
+        private readonly float[] floatBuf = new float[8820];
+
+        private readonly HighpassFilter radioHp;
+        private readonly LowpassFilter radioLp;
+        private readonly LowpassFilter muffleLp;
+        private readonly LowpassFilter narrowLp;
+        private readonly HighpassFilter staticHp;
+
+        private uint rngState = 0x9E3779B9u;
+        private float currentDropEnv = 1f;
+        private float targetDropEnv = 1f;
+        private int dropSamplesRemaining = 0;
+        private float currentBurstGain = 0.3f;
+        private float targetBurstGain = 0.3f;
+        private int burstSamplesRemaining = 0;
+        private double phasePos = 0.0;
+        private int holdCounter = 0;
+        private float heldSample = 0f;
+
+        public volatile float LiveGarble = 0f;
+        public volatile bool LiveMuffled = false;
+        public volatile float LiveStaticScale = 1f;
+        public volatile bool LiveRadioFilter = false;
+        public volatile float CurrentAmplitude = 0f;
+
+        public override double? DurationSeconds => durationSeconds;
+
+        public DynamicVoiceSound(SoundManager owner, short[] samples, int sampleRate)
+            : base(owner, "BaroVoices_DynamicStream", stream: true, streamsReliably: true, xElement: null, getFullPath: false)
+        {
+            pcmSamples = samples ?? Array.Empty<short>();
+            base.ALFormat = 4353; // AL_FORMAT_MONO16
+            base.SampleRate = sampleRate > 0 ? sampleRate : 48000;
+            durationSeconds = pcmSamples.Length / (double)base.SampleRate;
+            rngState ^= (uint)Environment.TickCount;
+            if (rngState == 0) rngState = 0x6D2B79F5u;
+
+            radioHp = new HighpassFilter(base.SampleRate, 350.0);
+            radioLp = new LowpassFilter(base.SampleRate, 4800.0);
+            muffleLp = new LowpassFilter(base.SampleRate, 600.0);
+            narrowLp = new LowpassFilter(base.SampleRate, 2200.0);
+            staticHp = new HighpassFilter(base.SampleRate, 300.0);
+        }
+
+        private float NextRand01()
+        {
+            uint x = rngState;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            rngState = x;
+            return (x & 0x00FFFFFFu) / 16777216f;
+        }
+
+        public override int FillStreamBuffer(int samplePos, short[] buffer)
+        {
+            if (buffer == null || buffer.Length == 0) return 0;
+            int startSample = samplePos / 2;
+            if (startSample >= pcmSamples.Length) return 0;
+
+            int remaining = pcmSamples.Length - startSample;
+            // Use 4410-sample (~91ms @ 48kHz) chunks until end so SoundChannel.UpdateStream (num3 * 2 < 8820) detects EOF cleanly at the true end.
+            int count = Math.Min(remaining, Math.Min(4410, buffer.Length));
+            if (count <= 0) return 0;
+
+            float garble = LiveGarble;
+            bool muffled = LiveMuffled;
+            bool useRadio = LiveRadioFilter;
+            float staticScale = LiveStaticScale;
+
+            float lossNorm = (garble >= 0.30f) ? Math.Clamp((garble - 0.30f) / 0.70f, 0f, 1f) : 0f;
+            float degradation = (staticScale > 0f && lossNorm > 0f) ? Math.Clamp(lossNorm * staticScale, 0f, 1f) : 0f;
+
+            float ampSum = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                float s = pcmSamples[startSample + i] / 32767f;
+
+                if (useRadio)
+                {
+                    s = radioHp.Process(s);
+                    s = radioLp.Process(s);
+                    s = (float)Math.Tanh(s * 1.25f);
+                }
+
+                if (degradation > 0.001f)
+                {
+                    if (dropSamplesRemaining <= 0)
+                    {
+                        dropSamplesRemaining = Math.Max(1, (int)(base.SampleRate * (0.032f + NextRand01() * 0.035f)));
+                        float dropProb = Math.Clamp(lossNorm * 0.82f, 0f, 0.92f);
+                        targetDropEnv = (NextRand01() < dropProb) ? (0.02f + NextRand01() * 0.14f) : 1.0f;
+                    }
+                    dropSamplesRemaining--;
+                    currentDropEnv += (targetDropEnv - currentDropEnv) * 0.015f;
+
+                    if (burstSamplesRemaining <= 0)
+                    {
+                        burstSamplesRemaining = Math.Max(1, (int)(base.SampleRate * (0.015f + NextRand01() * 0.025f)));
+                        float burstProb = 0.25f + degradation * 0.55f;
+                        targetBurstGain = (NextRand01() < burstProb) ? (0.75f + NextRand01() * 1.15f) : 0.20f;
+                    }
+                    burstSamplesRemaining--;
+                    currentBurstGain += (targetBurstGain - currentBurstGain) * 0.025f;
+
+                    // Overdrive & bandwidth narrowing
+                    s = narrowLp.Process(s) * (1f - degradation * 0.65f) + s * (degradation * 0.35f);
+                    float drive = 1.0f + degradation * 4.0f;
+                    s = (float)Math.Tanh(s * drive);
+
+                    // Digital sample-and-hold crunch on heavy interference
+                    if (degradation > 0.35f)
+                    {
+                        int step = degradation > 0.70f ? 3 : 2;
+                        if (holdCounter <= 0)
+                        {
+                            heldSample = s;
+                            holdCounter = step;
+                        }
+                        holdCounter--;
+                        float crunchBlend = Math.Clamp((degradation - 0.35f) * 1.15f, 0f, 0.72f);
+                        s = s * (1f - crunchBlend) + heldSample * crunchBlend;
+                    }
+
+                    // Carrier AM flutter
+                    phasePos += (27.0 + 19.0 * degradation) / base.SampleRate;
+                    if (phasePos > 1.0) phasePos -= 1.0;
+                    float flutter = 1.0f - (degradation * 0.45f) * (0.5f + 0.5f * (float)Math.Sin(phasePos * Math.PI * 2.0));
+
+                    float voiceAtten = Math.Max(0.25f, 1.0f - degradation * 0.65f);
+                    s = s * currentDropEnv * flutter * voiceAtten;
+
+                    // Burst crackle & hiss that surges during signal dropouts
+                    float white = NextRand01() * 2f - 1f;
+                    float spiky = Math.Sign(white) * (float)Math.Pow(Math.Abs(white), Math.Max(1.0f, 2.2f - degradation * 0.8f));
+                    float dropoutBoost = 1.0f + (1.0f - currentDropEnv) * (1.35f * degradation);
+                    float noiseAmp = 0.018f + (float)Math.Pow(degradation, 1.15) * 0.38f;
+                    float noise = staticHp.Process((white * 0.45f + spiky * 0.75f) * currentBurstGain * dropoutBoost * noiseAmp);
+                    s += noise;
+                }
+
+                if (muffled)
+                {
+                    s = muffleLp.Process(s);
+                }
+
+                s = Math.Clamp(s, -1.0f, 1.0f);
+                buffer[i] = (short)(s * 32767f);
+                ampSum = Math.Max(ampSum, Math.Abs(s));
+            }
+            CurrentAmplitude = ampSum;
+            return count;
+        }
+
+        public override float GetAmplitudeAtPlaybackPos(int playbackPos)
+        {
+            int idx = playbackPos / 2;
+            if (idx >= 0 && idx < pcmSamples.Length)
+            {
+                return Math.Abs(pcmSamples[idx]) / 32767f;
+            }
+            return CurrentAmplitude;
+        }
+    }
 
     private sealed class ActiveVoiceChannel
     {
@@ -296,6 +535,8 @@ public static class TTSManager
         public string MsgType;
         public string TempFile;
         public double NextMuffleCheckTime;
+        public float? ForcedGarble;
+        public int? StaticIntensityOverride;
     }
 
     private sealed class PendingVoiceLoad
@@ -308,18 +549,153 @@ public static class TTSManager
         public double TimeoutAt;
     }
 
+    private sealed class RawChatEntry
+    {
+        public string RawText;
+        public double Timestamp;
+    }
+
+    private static readonly ConcurrentDictionary<Character, RawChatEntry> rawChatHistory = new ConcurrentDictionary<Character, RawChatEntry>();
+
     private static readonly List<ActiveVoiceChannel> activeVoiceChannels = new List<ActiveVoiceChannel>();
     private static readonly List<PendingVoiceLoad> pendingVoiceLoads = new List<PendingVoiceLoad>();
     private static readonly ConcurrentDictionary<Character, double> playbackReservations = new ConcurrentDictionary<Character, double>();
     private static double radioReservationUntil = 0;
     private static string lastRenderedStatusText = null;
     private static bool? lastRenderedServerRunning = null;
+    private static bool lastRenderedHasIssue = false;
+
+    public static string HarmonyPatchError = null;
+    public static string ServerDiagnosticReason = "";
+    public static bool ServerPortConflict = false;
+    public static bool ServerOutdated = false;
+    private static int isCheckingServer = 0;
+    private static bool wasEverConnected = false;
+    private static string lastLoggedConnectError = "";
+    private static int consecutiveTtsFailures = 0;
+
+    private static readonly object logFileLock = new object();
+    private static string cachedLogFilePath = null;
+    private static bool logRotatedThisSession = false;
+    private static readonly HashSet<string> reportedConflictKeys = new HashSet<string>();
+    public static readonly List<string> ActiveConflicts = new List<string>();
+
+    public static string GetLogFilePath()
+    {
+        if (!string.IsNullOrEmpty(cachedLogFilePath)) return cachedLogFilePath;
+        string path = GetConfigFilePath("BaroVoices_TTS.log");
+        if (string.IsNullOrEmpty(path) || path == "BaroVoices_TTS.log")
+        {
+            try
+            {
+                string fallbackDir = Path.Combine(Path.GetTempPath(), "BarotraumaTTS");
+                if (!Directory.Exists(fallbackDir)) Directory.CreateDirectory(fallbackDir);
+                path = Path.Combine(fallbackDir, "BaroVoices_TTS.log");
+            }
+            catch { }
+        }
+        cachedLogFilePath = path;
+        return cachedLogFilePath;
+    }
+
+    public static void WriteLog(string level, string message, bool mirrorToConsole = false)
+    {
+        if (string.IsNullOrEmpty(message)) return;
+        try
+        {
+            string normLevel = string.IsNullOrEmpty(level) ? "INFO" : level.ToUpperInvariant();
+            bool alwaysWriteFile = normLevel == "ERROR" || normLevel == "WARN" || normLevel == "CONFLICT" || normLevel == "EVENT";
+
+            if (DebugLogging || mirrorToConsole)
+            {
+                try
+                {
+                    if (normLevel == "ERROR") LuaCsLogger.LogError(message);
+                    else LuaCsLogger.Log(message);
+                }
+                catch { }
+            }
+
+            if (!alwaysWriteFile && !DebugLogging) return;
+
+            lock (logFileLock)
+            {
+                string logPath = GetLogFilePath();
+                if (string.IsNullOrEmpty(logPath)) return;
+
+                if (!logRotatedThisSession)
+                {
+                    logRotatedThisSession = true;
+                    try
+                    {
+                        if (File.Exists(logPath) && new FileInfo(logPath).Length > 1024 * 1024)
+                        {
+                            string prevPath = Path.Combine(Path.GetDirectoryName(logPath) ?? "", "BaroVoices_TTS.prev.log");
+                            if (File.Exists(prevPath)) File.Delete(prevPath);
+                            File.Move(logPath, prevPath);
+                        }
+                    }
+                    catch { }
+                }
+
+                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{normLevel}] {message}{Environment.NewLine}";
+                File.AppendAllText(logPath, line, System.Text.Encoding.UTF8);
+            }
+        }
+        catch { }
+    }
 
     public static void Log(string message)
     {
-        if (DebugLogging)
+        if (string.IsNullOrEmpty(message)) return;
+        string level = "DEBUG";
+        if (message.IndexOf("ERROR", StringComparison.OrdinalIgnoreCase) >= 0) level = "ERROR";
+        else if (message.IndexOf("WARNING", StringComparison.OrdinalIgnoreCase) >= 0) level = "WARN";
+        WriteLog(level, message, DebugLogging);
+    }
+
+    public static void OpenPathInOS(string targetPath)
+    {
+        try
         {
-            LuaCsLogger.Log(message);
+            if (string.IsNullOrEmpty(targetPath)) return;
+            string fullPath = Path.GetFullPath(targetPath);
+            if (IsUnixOrLinux() || IsMacOS())
+            {
+                string opener = IsMacOS() ? "open" : "xdg-open";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = opener,
+                    Arguments = $"\"{fullPath}\"",
+                    UseShellExecute = false
+                });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = fullPath,
+                    UseShellExecute = true
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteLog("ERROR", "[BaroVoices TTS] Failed to open path '" + targetPath + "': " + ex.Message);
+        }
+    }
+
+    public static void OpenLogsFolder()
+    {
+        string logPath = GetLogFilePath();
+        string dir = Path.GetDirectoryName(logPath);
+        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+        {
+            OpenPathInOS(dir);
+        }
+        else if (!string.IsNullOrEmpty(logPath) && File.Exists(logPath))
+        {
+            OpenPathInOS(logPath);
         }
     }
 
@@ -348,11 +724,15 @@ public static class TTSManager
 
         if (StatusLabelRef != null && StatusLabelRef.RectTransform != null && StatusLabelRef.RectTransform.Parent != null)
         {
-            if (lastRenderedServerRunning != IsServerRunning || lastRenderedStatusText != ServerStatusText)
+            bool hasIssue = ServerPortConflict || ServerOutdated || ActiveConflicts.Count > 0;
+            if (lastRenderedServerRunning != IsServerRunning || lastRenderedStatusText != ServerStatusText || lastRenderedHasIssue != hasIssue)
             {
                 lastRenderedServerRunning = IsServerRunning;
                 lastRenderedStatusText = ServerStatusText;
-                StatusLabelRef.TextColor = IsServerRunning ? Color.LimeGreen : Color.Tomato;
+                lastRenderedHasIssue = hasIssue;
+                StatusLabelRef.TextColor = ServerPortConflict
+                    ? Color.Tomato
+                    : ((ServerOutdated || ActiveConflicts.Count > 0) ? Color.Orange : (IsServerRunning ? Color.LimeGreen : Color.Tomato));
                 string prefix = IsRussianLanguage ? "● Сервер: " : (IsChineseLanguage ? "● 服务器: " : "● Server: ");
                 StatusLabelRef.Text = prefix + ServerStatusText;
             }
@@ -381,6 +761,21 @@ public static class TTSManager
                         try { if (File.Exists(pathToDel)) File.Delete(pathToDel); } catch { }
                     }
                     activeVoiceChannels.RemoveAt(i);
+                }
+                else if (entry.Sound is DynamicVoiceSound dynSound)
+                {
+                    if (msgType != "Radio" && character != null && !character.Removed)
+                    {
+                        channel.Position = new Vector3(character.WorldPosition.X, character.WorldPosition.Y, 0f);
+                    }
+                    if (now >= entry.NextMuffleCheckTime)
+                    {
+                        entry.NextMuffleCheckTime = now + 0.05; // 20Hz live DSP parameter updates
+                        dynSound.LiveMuffled = ShouldMuffleLocalSpeech(character, msgType);
+                        dynSound.LiveGarble = entry.ForcedGarble ?? ComputeLiveGarble(character, msgType);
+                        dynSound.LiveStaticScale = (entry.StaticIntensityOverride ?? Settings.RadioStaticIntensity) / 100f;
+                        dynSound.LiveRadioFilter = (msgType == "Radio" && Settings.EnableRadioFilter);
+                    }
                 }
                 else if (character != null && !character.Removed)
                 {
@@ -470,7 +865,7 @@ public static class TTSManager
                             radioReservationUntil = now + 1.5;
                             isRadioBusy = true;
                         }
-                        PlayWavBytes(nextAudio.Character, nextAudio.WavBytes, nextAudio.Volume, nextAudio.MsgType, nextAudio.Distance);
+                        PlayWavBytes(nextAudio.Character, nextAudio.WavBytes, nextAudio.Volume, nextAudio.MsgType, nextAudio.Distance, nextAudio.ForcedGarble, nextAudio.StaticIntensityOverride);
                     }
                 }
             }
@@ -493,7 +888,7 @@ public static class TTSManager
 
                 if (!isGlobalSpeaking && globalVoiceQueue.TryDequeue(out var globalAudio))
                 {
-                    PlayWavBytes(globalAudio.Character, globalAudio.WavBytes, globalAudio.Volume, globalAudio.MsgType, globalAudio.Distance);
+                    PlayWavBytes(globalAudio.Character, globalAudio.WavBytes, globalAudio.Volume, globalAudio.MsgType, globalAudio.Distance, globalAudio.ForcedGarble, globalAudio.StaticIntensityOverride);
                 }
             }
         }
@@ -503,7 +898,7 @@ public static class TTSManager
         return new List<string> { "aidar", "baya", "kseniya", "xenia", "eugene", "ru_ruslan", "ru_denis", "en_0", "en_1", "en_2", "en_3", "en_4", "en_5", "en_6", "en_7", "en_13", "en_15", "en_22" };
     }
 
-    private static void SendTTSRequest(Character character, string text, string voice, int rate, int volume, string msgType, float distance, int volumeBoost, string engine = "")
+    private static void SendTTSRequest(Character character, string text, string voice, int rate, int volume, string msgType, float distance, int volumeBoost, string engine = "", int? staticIntensityOverride = null, float? forcedGarble = null)
     {
         System.Threading.Tasks.Task.Run(async () =>
         {
@@ -512,12 +907,14 @@ public static class TTSManager
                 string finalEngine = string.IsNullOrEmpty(engine) ? Settings.TTSEngine : engine;
                 string escapedText = text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
                 string radioFilterParam = Settings.EnableRadioFilter ? "true" : "false";
-                string json = $"{{\"text\":\"{escapedText}\",\"voice\":\"{voice}\",\"rate\":{rate},\"volume\":{volume},\"boost\":{volumeBoost},\"msg_type\":\"{msgType}\",\"distance\":{distance.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)},\"sample_rate\":{Settings.SampleRate},\"engine\":\"{finalEngine}\",\"radio_filter\":{radioFilterParam}}}";
+                int staticIntensity = staticIntensityOverride ?? Settings.RadioStaticIntensity;
+                string json = $"{{\"text\":\"{escapedText}\",\"voice\":\"{voice}\",\"rate\":{rate},\"volume\":{volume},\"boost\":{volumeBoost},\"msg_type\":\"{msgType}\",\"distance\":{distance.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)},\"sample_rate\":{Settings.SampleRate},\"engine\":\"{finalEngine}\",\"radio_filter\":{radioFilterParam},\"static_intensity\":{staticIntensity},\"audio_format\":\"wav\"}}";
                 var content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json");
 
                 var response = await httpClient.PostAsync("http://127.0.0.1:5000/tts", content);
                 if (response.IsSuccessStatusCode)
                 {
+                    consecutiveTtsFailures = 0;
                     if (response.Headers.TryGetValues("X-TTS-Fallback", out var fallbackValues))
                     {
                         foreach (var val in fallbackValues)
@@ -536,9 +933,9 @@ public static class TTSManager
                     }
 
                     byte[] wavBytes = await response.Content.ReadAsByteArrayAsync();
-                    if (msgType == "Preview" || !Settings.EnableVoiceQueue)
+                    if (msgType == "Preview" || forcedGarble.HasValue || !Settings.EnableVoiceQueue)
                     {
-                        PlayWavBytes(character, wavBytes, volume, msgType, distance);
+                        PlayWavBytes(character, wavBytes, volume, msgType, distance, forcedGarble, staticIntensityOverride);
                     }
                     else
                     {
@@ -548,7 +945,9 @@ public static class TTSManager
                             WavBytes = wavBytes,
                             Volume = volume,
                             MsgType = msgType,
-                            Distance = distance
+                            Distance = distance,
+                            ForcedGarble = forcedGarble,
+                            StaticIntensityOverride = staticIntensityOverride
                         };
 
                         if (character != null)
@@ -564,56 +963,198 @@ public static class TTSManager
                 }
                 else
                 {
-                    TTSManager.Log("[BaroVoices TTS] HTTP Error: " + response.StatusCode);
+                    consecutiveTtsFailures++;
+                    string bodyPreview = "";
+                    try { bodyPreview = await response.Content.ReadAsStringAsync(); } catch { }
+                    if (bodyPreview != null && bodyPreview.Length > 200) bodyPreview = bodyPreview.Substring(0, 200);
+                    WriteLog("ERROR", $"[BaroVoices TTS] HTTP Error {(int)response.StatusCode} ({response.StatusCode}): {bodyPreview}");
+                    if (consecutiveTtsFailures == 3)
+                    {
+                        NotifyConflictOnce("tts_http_fail", GetLoc(
+                            "[BaroVoices TTS] [!] Сервер вернул ошибку при синтезе речи. Проверьте BaroVoices_TTS.log и Server/server.log.",
+                            "[BaroVoices TTS] [!] 语音合成请求返回错误，请查看 BaroVoices_TTS.log 和 Server/server.log。",
+                            "[BaroVoices TTS] [!] TTS server returned an HTTP error during synthesis. Check BaroVoices_TTS.log and Server/server.log."
+                        ), Color.Orange);
+                    }
                 }
             }
             catch (Exception e)
             {
-                TTSManager.Log("[BaroVoices TTS] Network TTS Error: " + e.Message);
+                consecutiveTtsFailures++;
+                string errDetail = e.InnerException != null ? $"{e.GetType().Name}: {e.Message} ({e.InnerException.Message})" : $"{e.GetType().Name}: {e.Message}";
+                WriteLog("ERROR", "[BaroVoices TTS] Network TTS Error: " + errDetail);
+                if (consecutiveTtsFailures == 3)
+                {
+                    NotifyConflictOnce("tts_network_error", GetLoc(
+                        "[BaroVoices TTS] [!] Нет связи с локальным сервером (127.0.0.1:5000). Если сервер запущен — откройте логи во вкладке Сервер.",
+                        "[BaroVoices TTS] [!] 无法连接本地服务器 (127.0.0.1:5000)。若服务器已启动，请在服务器标签页打开日志排查。",
+                        "[BaroVoices TTS] [!] Cannot reach local server (127.0.0.1:5000). Check Logs in the Server tab."
+                    ), Color.Orange);
+                }
             }
         });
     }
 
     private static DateTime lastFallbackNoticeTime = DateTime.MinValue;
 
-    public static void NotifyFallback(string reason = "")
+    public static void ShowInGameNotice(string msg, Color color, float duration = 7.0f)
     {
+        if (string.IsNullOrEmpty(msg)) return;
         RunOnMainThread(() =>
         {
             try
             {
-                if ((DateTime.UtcNow - lastFallbackNoticeTime).TotalSeconds < 20) return;
-                lastFallbackNoticeTime = DateTime.UtcNow;
+                GUI.AddMessage(msg, color, duration);
+            }
+            catch { }
 
-                string msg = GetLoc(
-                    "[BaroVoices TTS] [!] Ошибка Piper: голос временно переключён на Silero.",
-                    "[BaroVoices TTS] [!] Piper 合成异常：已自动切换至 Silero 引擎。",
-                    "[BaroVoices TTS] [!] Piper synthesis failed: temporarily fallen back to Silero."
-                );
-
-                try
+            try
+            {
+                ChatBox chatBox = GameMain.Client?.ChatBox ?? GameMain.GameSession?.CrewManager?.ChatBox;
+                if (chatBox != null)
                 {
-                    GUI.AddMessage(msg, Color.Orange, 6.0f);
+                    chatBox.AddMessage(ChatMessage.Create("", msg, ChatMessageType.Server, null));
                 }
-                catch { }
+            }
+            catch { }
+        });
+    }
 
-                try
+    public static void NotifyConflictOnce(string key, string localizedMsg, Color? color = null)
+    {
+        if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(localizedMsg)) return;
+        bool isNew;
+        lock (reportedConflictKeys)
+        {
+            isNew = reportedConflictKeys.Add(key);
+            if (isNew && !ActiveConflicts.Contains(localizedMsg))
+            {
+                ActiveConflicts.Add(localizedMsg);
+            }
+        }
+        if (isNew)
+        {
+            WriteLog("CONFLICT", $"[{key}] {localizedMsg}", true);
+            ShowInGameNotice(localizedMsg, color ?? Color.Orange, 9.0f);
+        }
+    }
+
+    public static void DetectEnvironmentConflicts()
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(HarmonyPatchError))
+            {
+                NotifyConflictOnce("harmony_init_fail", GetLoc(
+                    $"[BaroVoices TTS] [!] Ошибка Harmony-патча: {HarmonyPatchError}. Часть функций (меню/синхронизация чата) может не работать.",
+                    $"[BaroVoices TTS] [!] Harmony 补丁初始化失败：{HarmonyPatchError}。",
+                    $"[BaroVoices TTS] [!] Harmony patch failed: {HarmonyPatchError}. UI or chat sync may not work."
+                ), Color.Tomato);
+            }
+
+            // Check duplicate enabled mod packages
+            try
+            {
+                int enabledCount = 0;
+                List<string> enabledPaths = new List<string>();
+                foreach (var pkg in ContentPackageManager.EnabledPackages.All)
                 {
-                    ChatBox chatBox = GameMain.Client?.ChatBox ?? GameMain.GameSession?.CrewManager?.ChatBox;
-                    if (chatBox != null)
+                    if (pkg?.Name != null && pkg.Name.IndexOf("barovoices", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        chatBox.AddMessage(ChatMessage.Create("", msg, ChatMessageType.Server, null));
+                        enabledCount++;
+                        enabledPaths.Add(pkg.Name + " (" + (pkg.Dir ?? "?") + ")");
                     }
                 }
-                catch { }
-
-                Log("[BaroVoices TTS] Fallback notification sent: " + msg);
+                WriteLog("INFO", "[BaroVoices TTS] Enabled matching packages: " + enabledCount + (enabledPaths.Count > 0 ? " -> " + string.Join("; ", enabledPaths) : ""));
+                if (enabledCount > 1)
+                {
+                    NotifyConflictOnce("duplicate_mod", GetLoc(
+                        "[BaroVoices TTS] [!] КОНФЛИКТ: включено сразу несколько копий мода BaroVoices TTS (например Workshop + LocalMods). Отключите лишнюю копию!",
+                        "[BaroVoices TTS] [!] 冲突警告：同时启用了多份 BaroVoices TTS 模组（如工坊版 + 本地版），请禁用重复副本！",
+                        "[BaroVoices TTS] [!] CONFLICT: Multiple BaroVoices TTS packages are enabled (e.g. Workshop + LocalMods). Disable one copy!"
+                    ), Color.Tomato);
+                }
             }
             catch (Exception ex)
             {
-                Log("[BaroVoices TTS] NotifyFallback error: " + ex.Message);
+                WriteLog("WARN", "[BaroVoices TTS] Package scan skipped: " + ex.Message);
             }
-        });
+
+            // Check third-party Harmony conflicts on ChatMessage.ApplyDistanceEffect
+            try
+            {
+                var applyDistMethod = typeof(ChatMessage).GetMethod(
+                    "ApplyDistanceEffect",
+                    BindingFlags.Public | BindingFlags.Static,
+                    null,
+                    new Type[] { typeof(string), typeof(ChatMessageType), typeof(Character), typeof(Character) },
+                    null
+                );
+                if (applyDistMethod != null)
+                {
+                    var info = Harmony.GetPatchInfo(applyDistMethod);
+                    if (info != null)
+                    {
+                        var externalOwners = new HashSet<string>();
+                        foreach (var p in info.Prefixes) if (!string.IsNullOrEmpty(p?.owner) && p.owner != "ttsmod.ui") externalOwners.Add(p.owner);
+                        foreach (var p in info.Postfixes) if (!string.IsNullOrEmpty(p?.owner) && p.owner != "ttsmod.ui") externalOwners.Add(p.owner);
+                        if (externalOwners.Count > 0)
+                        {
+                            string owners = string.Join(", ", externalOwners);
+                            NotifyConflictOnce("harmony_chat_conflict_" + owners, GetLoc(
+                                $"[BaroVoices TTS] [!] КОНФЛИКТ ЧАТА: другой мод ({owners}) также меняет ApplyDistanceEffect. Возможен сбой синхронизации рации/помех.",
+                                $"[BaroVoices TTS] [!] 聊天补丁冲突：其他模组 ({owners}) 也在修改 ApplyDistanceEffect，可能影响无线电杂音同步。",
+                                $"[BaroVoices TTS] [!] CHAT CONFLICT: Another mod ({owners}) also patches ApplyDistanceEffect. Radio/chat sync may conflict."
+                            ), Color.Orange);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog("WARN", "[BaroVoices TTS] Harmony conflict scan failed: " + ex.Message);
+            }
+
+            // Check server files presence
+            bool isUnix = IsUnixOrLinux() || IsMacOS();
+            string scriptPath = TTSModMenu.GetModPath(isUnix ? "start_server.sh" : "start_server.bat");
+            string pyPath = TTSModMenu.GetModPath(Path.Combine("Server", "silero_server.py"));
+            WriteLog("INFO", $"[BaroVoices TTS] Mod files check: script='{scriptPath}' ({File.Exists(scriptPath)}), server='{pyPath}' ({File.Exists(pyPath)})");
+            if (!File.Exists(pyPath) || !File.Exists(scriptPath))
+            {
+                NotifyConflictOnce("missing_server_files", GetLoc(
+                    "[BaroVoices TTS] [!] Не найдены файлы сервера (Server/silero_server.py или скрипт запуска). Проверьте целостность папки мода.",
+                    "[BaroVoices TTS] [!] 未找到服务端文件 (Server/silero_server.py 或启动脚本)，请检查模组完整性。",
+                    "[BaroVoices TTS] [!] Missing TTS server files (Server/silero_server.py or launch script). Verify mod folder integrity."
+                ), Color.Tomato);
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteLog("ERROR", "[BaroVoices TTS] DetectEnvironmentConflicts error: " + ex.Message);
+        }
+    }
+
+    public static void NotifyFallback(string reason = "")
+    {
+        try
+        {
+            if ((DateTime.UtcNow - lastFallbackNoticeTime).TotalSeconds < 20) return;
+            lastFallbackNoticeTime = DateTime.UtcNow;
+
+            string msg = GetLoc(
+                "[BaroVoices TTS] [!] Ошибка Piper: голос временно переключён на Silero.",
+                "[BaroVoices TTS] [!] Piper 合成异常：已自动切换至 Silero 引擎。",
+                "[BaroVoices TTS] [!] Piper synthesis failed: temporarily fallen back to Silero."
+            );
+
+            ShowInGameNotice(msg, Color.Orange, 6.0f);
+            WriteLog("WARN", "[BaroVoices TTS] Fallback notification sent: " + msg + (string.IsNullOrEmpty(reason) ? "" : " (" + reason + ")"));
+        }
+        catch (Exception ex)
+        {
+            WriteLog("ERROR", "[BaroVoices TTS] NotifyFallback error: " + ex.Message);
+        }
     }
 
     public static string ServerStatusText = "Checking...";
@@ -632,33 +1173,340 @@ public static class TTSManager
 
     public static async void CheckServerStatusAsync()
     {
+        if (System.Threading.Interlocked.CompareExchange(ref isCheckingServer, 1, 0) != 0) return;
         try
         {
-            var response = await httpClient.GetAsync("http://127.0.0.1:5000/voices");
-            IsServerRunning = response.IsSuccessStatusCode;
-            ServerStatusText = IsServerRunning ? (IsRussianLanguage ? "Работает (OK)" : "Running (OK)") : (IsRussianLanguage ? "Не запущен" : "Not running");
+            using (var cts = new System.Threading.CancellationTokenSource(4000))
+            {
+                var response = await httpClient.GetAsync("http://127.0.0.1:5000/voices", cts.Token);
+                string body = "";
+                try { body = await response.Content.ReadAsStringAsync(); } catch { }
+
+                if (response.IsSuccessStatusCode && body != null && body.IndexOf("BaroVoicesTTS", StringComparison.Ordinal) >= 0)
+                {
+                    bool newlyConnected = !IsServerRunning || ServerPortConflict;
+                    IsServerRunning = true;
+                    ServerPortConflict = false;
+                    ServerOutdated = false;
+                    ServerDiagnosticReason = "";
+                    wasEverConnected = true;
+                    lastLoggedConnectError = "";
+                    ServerStatusText = GetLoc("Работает (OK)", "运行正常 (OK)", "Running (OK)");
+                    if (newlyConnected)
+                    {
+                        WriteLog("EVENT", "[BaroVoices TTS] Connected cleanly to BaroVoicesTTS server on 127.0.0.1:5000.");
+                    }
+                }
+                else if (response.IsSuccessStatusCode && body != null && body.IndexOf("\"status\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    bool newlyConnected = !IsServerRunning;
+                    IsServerRunning = true;
+                    ServerPortConflict = false;
+                    ServerOutdated = true;
+                    ServerDiagnosticReason = "Outdated silero_server.py (< 1.2.7)";
+                    wasEverConnected = true;
+                    lastLoggedConnectError = "";
+                    ServerStatusText = GetLoc("Устарел (обновите сервер)", "服务端版本过旧", "Outdated Server");
+                    if (newlyConnected)
+                    {
+                        WriteLog("WARN", "[BaroVoices TTS] Connected to legacy silero_server.py without service handshake.");
+                    }
+                    NotifyConflictOnce("server_outdated", GetLoc(
+                        "[BaroVoices TTS] [!] Запущен старый silero_server.py — перезапустите сервер из обновлённой папки мода для динамической рации.",
+                        "[BaroVoices TTS] [!] 检测到旧版 silero_server.py，请从新版模组目录重启服务器。",
+                        "[BaroVoices TTS] [!] Legacy silero_server.py detected — restart the server from the updated mod folder for dynamic radio static."
+                    ), Color.Orange);
+                }
+                else
+                {
+                    IsServerRunning = false;
+                    ServerPortConflict = true;
+                    ServerOutdated = false;
+                    ServerDiagnosticReason = $"HTTP {(int)response.StatusCode} from 127.0.0.1:5000 (not BaroVoicesTTS)";
+                    ServerStatusText = GetLoc("Конфликт порта 5000!", "5000 端口冲突!", "Port 5000 Conflict!");
+                    WriteLog("CONFLICT", "[BaroVoices TTS] Port 5000 occupied by non-BaroVoices responder: " + ServerDiagnosticReason);
+                    NotifyConflictOnce("port_5000_conflict", GetLoc(
+                        $"[BaroVoices TTS] [!] КОНФЛИКТ ПОРТА 5000: на 127.0.0.1:5000 отвечает другая программа (HTTP {(int)response.StatusCode}). Закройте её и перезапустите TTS-сервер!",
+                        $"[BaroVoices TTS] [!] 5000 端口冲突：127.0.0.1:5000 被其他程序占用 (HTTP {(int)response.StatusCode})，请关闭冲突程序并重启服务器！",
+                        $"[BaroVoices TTS] [!] PORT 5000 CONFLICT: Another app is responding on 127.0.0.1:5000 (HTTP {(int)response.StatusCode}). Close it and restart TTS server!"
+                    ), Color.Tomato);
+                }
+            }
         }
-        catch
+        catch (Exception ex)
         {
             IsServerRunning = false;
-            ServerStatusText = IsRussianLanguage ? "Не запущен" : "Not running";
+            ServerPortConflict = false;
+            ServerOutdated = false;
+            string detail = ex.InnerException != null ? $"{ex.InnerException.GetType().Name}: {ex.InnerException.Message}" : $"{ex.GetType().Name}: {ex.Message}";
+            ServerDiagnosticReason = detail;
+            ServerStatusText = GetLoc("Не запущен", "未运行", "Not running");
+            if (lastLoggedConnectError != detail)
+            {
+                lastLoggedConnectError = detail;
+                WriteLog("WARN", "[BaroVoices TTS] Server status check failed (127.0.0.1:5000): " + detail);
+            }
+            if (wasEverConnected)
+            {
+                wasEverConnected = false;
+                NotifyConflictOnce("server_lost", GetLoc(
+                    "[BaroVoices TTS] [!] Потеряна связь с локальным TTS-сервером (127.0.0.1:5000). Проверьте окно сервера и логи.",
+                    "[BaroVoices TTS] [!] 与本地 TTS 服务器 (127.0.0.1:5000) 的连接已断开，请检查服务器窗口及日志。",
+                    "[BaroVoices TTS] [!] Lost connection to local TTS server (127.0.0.1:5000). Check the server console and logs."
+                ), Color.Orange);
+            }
+        }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref isCheckingServer, 0);
         }
     }
 
-    private static void PlayWavBytes(Character character, byte[] wavBytes, int volume, string msgType, float distance)
+    public static bool OnApplyDistanceEffectPrefix(string message, ChatMessageType type, Character sender, Character receiver, ref string __result)
     {
         try
         {
+            if (sender != null && !string.IsNullOrEmpty(message))
+            {
+                rawChatHistory[sender] = new RawChatEntry
+                {
+                    RawText = message,
+                    Timestamp = Timing.TotalTime
+                };
+            }
+
+            // Only override vanilla chat garbling if ForceRadioMode is on or a custom RadioEffectiveRange is set
+            if ((Settings.ForceRadioMode || Settings.RadioEffectiveRange > 0) &&
+                sender != null && receiver != null &&
+                (type == ChatMessageType.Default || type == ChatMessageType.Radio || type == ChatMessageType.Order))
+            {
+                ChatMessageType effectiveType = Settings.ForceRadioMode ? ChatMessageType.Radio : type;
+                float garble = ComputeChatGarbleAmount(effectiveType, sender, receiver);
+                __result = ChatMessage.ApplyDistanceEffect(message, garble);
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static bool HasLetterOrDigit(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (char.IsLetterOrDigit(text[i])) return true;
+        }
+        return false;
+    }
+
+    private static string ResolveRawChatText(Character character, string chatText)
+    {
+        if (character == null || string.IsNullOrEmpty(chatText)) return chatText;
+        if (rawChatHistory.TryGetValue(character, out var entry) && entry != null && !string.IsNullOrEmpty(entry.RawText))
+        {
+            if (Timing.TotalTime - entry.Timestamp <= 3.0)
+            {
+                // Always prefer the ungarbled original if it has no dashes or chatText contains dashes
+                if (chatText.IndexOf('-') >= 0 || entry.RawText.Length >= chatText.Length)
+                {
+                    return entry.RawText;
+                }
+            }
+        }
+        return chatText;
+    }
+
+    private static bool TryGetConnectedRadios(Character listener, Character speaker, out WifiComponent listenerRadio, out WifiComponent speakerRadio)
+    {
+        listenerRadio = null;
+        speakerRadio = null;
+        if (listener?.Inventory == null || speaker?.Inventory == null || listener.IsDead) return false;
+
+        try
+        {
+            foreach (Item lItem in listener.Inventory.AllItems)
+            {
+                if (lItem == null || !listener.HasEquippedItem(lItem)) continue;
+                var lWifi = lItem.GetComponent<WifiComponent>();
+                if (lWifi == null || !lWifi.LinkToChat) continue;
+
+                foreach (Item sItem in speaker.Inventory.AllItems)
+                {
+                    if (sItem == null || !speaker.HasEquippedItem(sItem)) continue;
+                    var sWifi = sItem.GetComponent<WifiComponent>();
+                    if (sWifi == null || !sWifi.LinkToChat) continue;
+
+                    if (lWifi.CanReceive(sWifi))
+                    {
+                        listenerRadio = lWifi;
+                        speakerRadio = sWifi;
+                        return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static float ComputeChatGarbleAmount(ChatMessageType type, Character sender, Character receiver)
+    {
+        if (sender == null || receiver == null || sender == receiver) return 0f;
+
+        float range = 2200f;
+        if (type == ChatMessageType.Default && sender.SpeechImpediment > 0f)
+        {
+            range *= Math.Max(0f, 1f - sender.SpeechImpediment / 100f);
+        }
+
+        if (type == ChatMessageType.Radio || type == ChatMessageType.Order)
+        {
+            if (TryGetConnectedRadios(receiver, sender, out var lWifi, out var sWifi))
+            {
+                float radioRange = Settings.RadioEffectiveRange > 0 ? Math.Min(sWifi.Range, Settings.RadioEffectiveRange) : sWifi.Range;
+                float g = ChatMessage.GetGarbleAmount(lWifi.Item, sWifi.Item, radioRange, 0f);
+                if (sender.SpeechImpediment > 0f)
+                {
+                    g = Math.Max(g, sender.SpeechImpediment / 100f);
+                }
+                return g;
+            }
+            else if (Settings.ForceRadioMode)
+            {
+                // Even without equipped headsets when ForceRadioMode is enabled, use RadioEffectiveRange (or 3500f fallback if > 0)
+                float effRange = Settings.RadioEffectiveRange > 0 ? Settings.RadioEffectiveRange : 35000f;
+                return ChatMessage.GetGarbleAmount(receiver, sender, effRange, 0f);
+            }
+        }
+
+        return ChatMessage.GetGarbleAmount(receiver, sender, range, 3f);
+    }
+
+    private static float ComputeLiveGarble(Character speaker, string msgType)
+    {
+        if (msgType == "Preview") return 0f;
+        var listener = Character.Controlled;
+        if (speaker == null || listener == null || speaker == listener) return 0f;
+
+        ChatMessageType type = ChatMessageType.Default;
+        if (msgType == "Radio") type = ChatMessageType.Radio;
+        else if (msgType == "Order") type = ChatMessageType.Order;
+
+        return ComputeChatGarbleAmount(type, speaker, listener);
+    }
+
+    private static bool TryParseWavPcm16(byte[] bytes, out short[] samples, out int sampleRate)
+    {
+        samples = null;
+        sampleRate = 0;
+        if (bytes == null || bytes.Length < 44) return false;
+        // "RIFF" ... "WAVE"
+        if (bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F') return false;
+        if (bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E') return false;
+
+        int pos = 12;
+        int channels = 1;
+        int bitsPerSample = 16;
+        int dataOffset = -1;
+        int dataSize = 0;
+
+        while (pos + 8 <= bytes.Length)
+        {
+            string chunkId = System.Text.Encoding.ASCII.GetString(bytes, pos, 4);
+            int chunkSize = BitConverter.ToInt32(bytes, pos + 4);
+            int payloadPos = pos + 8;
+            if (chunkSize < 0 || payloadPos + chunkSize > bytes.Length)
+            {
+                chunkSize = Math.Max(0, bytes.Length - payloadPos);
+            }
+
+            if (chunkId == "fmt " && chunkSize >= 16)
+            {
+                channels = BitConverter.ToInt16(bytes, payloadPos + 2);
+                sampleRate = BitConverter.ToInt32(bytes, payloadPos + 4);
+                bitsPerSample = BitConverter.ToInt16(bytes, payloadPos + 14);
+            }
+            else if (chunkId == "data")
+            {
+                dataOffset = payloadPos;
+                dataSize = chunkSize;
+                break;
+            }
+            pos = payloadPos + chunkSize + (chunkSize & 1);
+        }
+
+        if (dataOffset < 0 || dataSize <= 0 || bitsPerSample != 16 || sampleRate <= 0 || channels <= 0)
+            return false;
+
+        int totalFrames = dataSize / (2 * channels);
+        if (totalFrames <= 0) return false;
+
+        short[] mono = new short[totalFrames];
+        for (int i = 0; i < totalFrames; i++)
+        {
+            int offset = dataOffset + i * 2 * channels;
+            if (channels == 1)
+            {
+                mono[i] = BitConverter.ToInt16(bytes, offset);
+            }
+            else
+            {
+                int sum = 0;
+                for (int c = 0; c < channels; c++) sum += BitConverter.ToInt16(bytes, offset + c * 2);
+                mono[i] = (short)(sum / channels);
+            }
+        }
+
+        // Upsample cleanly to 48kHz so 4410-sample OpenAL chunks are only ~91ms (fast real-time response to movement!)
+        if (sampleRate < 48000)
+        {
+            int targetRate = 48000;
+            int outLen = (int)((long)totalFrames * targetRate / sampleRate);
+            if (outLen > totalFrames)
+            {
+                short[] upsampled = new short[outLen];
+                double ratio = (double)(totalFrames - 1) / Math.Max(1, outLen - 1);
+                for (int i = 0; i < outLen; i++)
+                {
+                    double srcPos = i * ratio;
+                    int i0 = (int)srcPos;
+                    int i1 = Math.Min(i0 + 1, totalFrames - 1);
+                    double frac = srcPos - i0;
+                    upsampled[i] = (short)(mono[i0] + (mono[i1] - mono[i0]) * frac);
+                }
+                samples = upsampled;
+                sampleRate = targetRate;
+                return true;
+            }
+        }
+
+        samples = mono;
+        return true;
+    }
+
+    private static void PlayWavBytes(Character character, byte[] wavBytes, int volume, string msgType, float distance, float? forcedGarble = null, int? staticIntensityOverride = null)
+    {
+        try
+        {
+            int safeVolume = Math.Max(10, volume);
+
+            if (TryParseWavPcm16(wavBytes, out short[] pcmSamples, out int pcmRate))
+            {
+                TTSManager.Log($"[BaroVoices TTS] PlayWavBytes: Parsed WAV PCM ({pcmSamples.Length} samples @ {pcmRate}Hz). Volume: {safeVolume}");
+                RunOnMainThread(() => StartDynamicPlaybackOnMainThread(character, pcmSamples, pcmRate, safeVolume, msgType, forcedGarble, staticIntensityOverride));
+                return;
+            }
+
             string tempDir = Path.Combine(Path.GetTempPath(), "BarotraumaTTS");
             if (!Directory.Exists(tempDir)) Directory.CreateDirectory(tempDir);
 
             string tempFile = Path.Combine(tempDir, "tts_" + Guid.NewGuid().ToString("N") + ".ogg");
             File.WriteAllBytes(tempFile, wavBytes);
 
-            int safeVolume = Math.Max(10, volume);
             TTSManager.Log($"[BaroVoices TTS] PlayWavBytes: Saved temp file {tempFile}. Volume: {safeVolume}");
 
-            RunOnMainThread(() => StartSoundPlaybackOnMainThread(character, tempFile, safeVolume, msgType, allowRetry: true));
+            RunOnMainThread(() => StartSoundPlaybackOnMainThread(character, tempFile, safeVolume, msgType, forcedGarble, staticIntensityOverride));
         }
         catch (Exception ex)
         {
@@ -668,7 +1516,71 @@ public static class TTSManager
         }
     }
 
-    private static void StartSoundPlaybackOnMainThread(Character character, string tempFile, int safeVolume, string msgType, bool allowRetry)
+    private static void StartDynamicPlaybackOnMainThread(Character character, short[] pcmSamples, int pcmRate, int safeVolume, string msgType, float? forcedGarble, int? staticIntensityOverride)
+    {
+        try
+        {
+            var sm = GameMain.SoundManager;
+            if (sm == null || sm.Disabled)
+            {
+                if (character != null) playbackReservations.TryRemove(character, out double _);
+                if (msgType == "Radio") radioReservationUntil = 0;
+                return;
+            }
+
+            var dynSound = new DynamicVoiceSound(sm, pcmSamples, pcmRate)
+            {
+                LiveGarble = forcedGarble ?? ComputeLiveGarble(character, msgType),
+                LiveMuffled = ShouldMuffleLocalSpeech(character, msgType),
+                LiveStaticScale = (staticIntensityOverride ?? Settings.RadioStaticIntensity) / 100f,
+                LiveRadioFilter = (msgType == "Radio" && Settings.EnableRadioFilter)
+            };
+
+            float gain = (safeVolume / 100f) * 2.5f;
+            Vector2 pos = character != null ? character.WorldPosition : (Character.Controlled != null ? Character.Controlled.WorldPosition : Vector2.Zero);
+
+            var channel = (msgType == "Radio" || msgType == "Preview" || forcedGarble.HasValue || character == null)
+                ? dynSound.Play(null, gain, 1f, false)
+                : dynSound.Play(gain, 2200f, pos, false);
+
+            if (channel != null && channel.IsPlaying)
+            {
+                lock (activeVoiceChannels)
+                {
+                    activeVoiceChannels.Add(new ActiveVoiceChannel
+                    {
+                        Channel = channel,
+                        Sound = dynSound,
+                        Character = character,
+                        MsgType = msgType,
+                        TempFile = null,
+                        NextMuffleCheckTime = Timing.TotalTime + 0.05,
+                        ForcedGarble = forcedGarble,
+                        StaticIntensityOverride = staticIntensityOverride
+                    });
+                }
+                if (character != null) playbackReservations[character] = Timing.TotalTime + 0.20;
+                if (msgType == "Radio") radioReservationUntil = Timing.TotalTime + 0.20;
+                TTSManager.Log("[BaroVoices TTS] SUCCESS: DynamicVoiceSound streaming started.");
+            }
+            else
+            {
+                try { channel?.Dispose(); } catch { }
+                try { dynSound.Dispose(); } catch { }
+                if (character != null) playbackReservations.TryRemove(character, out double _);
+                if (msgType == "Radio") radioReservationUntil = 0;
+                TTSManager.Log("[BaroVoices TTS] ERROR: DynamicVoiceSound.Play() returned null or stopped.");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (character != null) playbackReservations.TryRemove(character, out double _);
+            if (msgType == "Radio") radioReservationUntil = 0;
+            TTSManager.Log("[BaroVoices TTS] StartDynamicPlayback Error: " + ex.Message);
+        }
+    }
+
+    private static void StartSoundPlaybackOnMainThread(Character character, string tempFile, int safeVolume, string msgType, float? forcedGarble = null, int? staticIntensityOverride = null)
     {
         try
         {
@@ -1040,6 +1952,9 @@ public static class TTSManager
         if (text.StartsWith("[BaroVoices", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[TTS", StringComparison.OrdinalIgnoreCase)) return;
         if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox" || msgType == "ServerMessageBoxInGame" || msgType == "Error" || msgType == "Dead" || msgType == "ServerLog" || msgType == "BlockedBySpamFilter") return;
         if (character.IsBot && !Settings.EnableBotTTS) return;
+        if (Settings.ForceRadioMode && msgType != "Preview") msgType = "Radio";
+        text = ResolveRawChatText(character, text);
+        if (text.IndexOf('-') >= 0 && !HasLetterOrDigit(text)) return;
         string charName = character.Name;
 
         if (character.IsBot)
@@ -1149,6 +2064,9 @@ public static class TTSManager
         if (text.StartsWith("[BaroVoices", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[TTS", StringComparison.OrdinalIgnoreCase)) return;
         if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox" || msgType == "ServerMessageBoxInGame" || msgType == "Error" || msgType == "Dead" || msgType == "ServerLog" || msgType == "BlockedBySpamFilter") return;
         if (character.IsBot && !Settings.EnableBotTTS) return;
+        if (Settings.ForceRadioMode && msgType != "Preview") msgType = "Radio";
+        text = ResolveRawChatText(character, text);
+        if (text.IndexOf('-') >= 0 && !HasLetterOrDigit(text)) return;
         
         string voice = string.IsNullOrEmpty(customVoice) ? "baya" : customVoice;
         string engine = customEngine;
@@ -1194,6 +2112,19 @@ public static class TTSManager
         SendTTSRequest(null, text, finalVoice, finalRate, finalVolume, "Preview", 0f, finalBoost, finalEngine);
     }
 
+    public static void PreviewRadio(string text, string voice, int speed, string engine, float distance, int staticIntensity, float? garbleOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        int finalRate = Settings.BaseRate + speed;
+        int finalVolume = Settings.GlobalVolume;
+        int finalBoost = Settings.VolumeBoost;
+        string finalEngine = string.IsNullOrEmpty(engine) ? Settings.TTSEngine : engine;
+        string finalVoice = string.IsNullOrEmpty(voice) ? "baya" : voice;
+
+        TTSManager.Log($"[BaroVoices TTS] PreviewRadio: distance={distance}, static={staticIntensity}%, garble={garbleOverride}");
+        SendTTSRequest(null, text, finalVoice, finalRate, finalVolume, "Radio", distance, finalBoost, finalEngine, staticIntensity, garbleOverride);
+    }
+
     public static void DetectGameLanguage()
     {
         bool isRussian = false;
@@ -1232,6 +2163,8 @@ public static class TTSManager
         CleanupTempAudioFiles();
         LoadSettings();
         LoadBotVoices();
+        WriteLog("EVENT", $"=== BaroVoices TTS v1.2.7 initialized | OS={Environment.OSVersion} | Lang={(IsRussianLanguage ? "ru" : (IsChineseLanguage ? "zh" : "en"))} | Debug={DebugLogging} ===");
+        DetectEnvironmentConflicts();
     }
 
     public static void Shutdown()
@@ -1256,6 +2189,7 @@ public static class TTSManager
         }
         characterVoiceQueues.Clear();
         playbackReservations.Clear();
+        rawChatHistory.Clear();
         while (globalVoiceQueue.TryDequeue(out _)) { }
         CleanupTempAudioFiles();
     }
@@ -1379,6 +2313,9 @@ public static class TTSManager
                         if (k == "EnableSuitMuffle" && bool.TryParse(v, out bool esm)) Settings.EnableSuitMuffle = esm;
                         if (k == "EnableRoomMuffle" && bool.TryParse(v, out bool erm)) Settings.EnableRoomMuffle = erm;
                         if (k == "EnableRadioFilter" && bool.TryParse(v, out bool erf)) Settings.EnableRadioFilter = erf;
+                        if (k == "ForceRadioMode" && bool.TryParse(v, out bool frm)) Settings.ForceRadioMode = frm;
+                        if (k == "RadioStaticIntensity" && int.TryParse(v, out int rsi)) Settings.RadioStaticIntensity = Math.Max(0, Math.Min(200, rsi));
+                        if (k == "RadioEffectiveRange" && int.TryParse(v, out int rer)) Settings.RadioEffectiveRange = Math.Max(0, Math.Min(15000, rer));
                     }
                 }
             }
@@ -1412,7 +2349,10 @@ public static class TTSManager
                 "EnableVoiceQueue=" + Settings.EnableVoiceQueue,
                 "EnableSuitMuffle=" + Settings.EnableSuitMuffle,
                 "EnableRoomMuffle=" + Settings.EnableRoomMuffle,
-                "EnableRadioFilter=" + Settings.EnableRadioFilter
+                "EnableRadioFilter=" + Settings.EnableRadioFilter,
+                "ForceRadioMode=" + Settings.ForceRadioMode,
+                "RadioStaticIntensity=" + Settings.RadioStaticIntensity,
+                "RadioEffectiveRange=" + Settings.RadioEffectiveRange
             };
             System.IO.File.WriteAllLines(GetConfigFilePath("TTSModSettings.txt"), lines);
         }
@@ -1854,6 +2794,10 @@ public static class TTSModMenu
             bool draftEnableSuitMuffle = TTSManager.EnableSuitMuffle;
             bool draftEnableRoomMuffle = TTSManager.EnableRoomMuffle;
             bool draftEnableRadioFilter = TTSManager.EnableRadioFilter;
+            bool draftForceRadioMode = TTSManager.ForceRadioMode;
+            int draftRadioStaticIntensity = TTSManager.RadioStaticIntensity;
+            int draftRadioEffectiveRange = TTSManager.RadioEffectiveRange;
+            bool draftDebugLogging = TTSManager.DebugLogging;
             string draftTTSEngine = TTSManager.TTSEngine;
             int draftSampleRate = TTSManager.SampleRate;
             string draftVoiceName = TTSManager.VoiceName;
@@ -1917,7 +2861,7 @@ public static class TTSModMenu
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.6 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.7 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
@@ -2014,9 +2958,9 @@ public static class TTSModMenu
             var contentCard = new GUIFrame(new RectTransform(new Vector2(1f, 0.81f), rightCol.RectTransform), style: "InnerFrame");
 
             // Slider builder helper in Plag / Terminal style
-            void AddSlider(GUILayoutGroup parent, string title, float curVal, float minVal, float maxVal, Func<float, string> format, Action<float> onMove, string tip = "", bool isBoost = false)
+            void AddSlider(GUILayoutGroup parent, string title, float curVal, float minVal, float maxVal, Func<float, string> format, Action<float> onMove, string tip = "", bool isBoost = false, float heightFrac = 0.18f)
             {
-                var sGroup = new GUILayoutGroup(new RectTransform(new Vector2(1f, 0.18f), parent.RectTransform)) { RelativeSpacing = 0.02f };
+                var sGroup = new GUILayoutGroup(new RectTransform(new Vector2(1f, heightFrac), parent.RectTransform)) { RelativeSpacing = 0.02f };
                 new GUITextBlock(new RectTransform(new Vector2(1f, 0.40f), sGroup.RectTransform), title, textAlignment: Alignment.CenterLeft)
                 {
                     TextColor = Color.LightGray
@@ -2301,7 +3245,7 @@ public static class TTSModMenu
                 prevBtn.OnClicked = (b, ud) =>
                 {
                     string sampleText = TTSManager.GetLoc("Внимание экипажу! Проверка связи, как слышно?", "全体船员注意！无线电通讯测试，收到请回答？", "Attention crew! Radio comms check, how do you copy?");
-                    TTSManager.PreviewVoice(sampleText, draftVoiceName, draftMySpeed, draftTTSEngine);
+                    TTSManager.PreviewRadio(sampleText, draftVoiceName, draftMySpeed, draftTTSEngine, 0f, draftRadioStaticIntensity, 0f);
                     return true;
                 };
 
@@ -2672,58 +3616,88 @@ public static class TTSModMenu
             Action showRadioTab = () =>
             {
                 contentCard.ClearChildren();
-                var layout = new GUILayoutGroup(new RectTransform(new Vector2(0.95f, 0.95f), contentCard.RectTransform, Anchor.Center)) { RelativeSpacing = 0.04f };
+                var layout = new GUILayoutGroup(new RectTransform(new Vector2(0.95f, 0.96f), contentCard.RectTransform, Anchor.Center)) { RelativeSpacing = 0.012f };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.08f), layout.RectTransform), TTSManager.GetLoc("РАЦИЯ И СКАФАНДРЫ", "对讲机与潜水服", "RADIO & SUITS"), textAlignment: Alignment.CenterLeft)
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.055f), layout.RectTransform), TTSManager.GetLoc("РАЦИЯ И СКАФАНДРЫ", "对讲机与潜水服", "RADIO & SUITS"), textAlignment: Alignment.CenterLeft)
                 {
                     TextColor = Color.White
                 };
 
-                var radioBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Эффект рации", "启用无线电对讲机滤波音效", "Radio Filter"))
+                var radioBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.075f), layout.RectTransform), TTSManager.GetLoc("Эффект рации", "启用无线电对讲机滤波音效", "Radio Filter"))
                 {
                     Selected = draftEnableRadioFilter,
-                    ToolTip = TTSManager.GetLoc("Добавляет эффект рации и фоновые помехи к сообщениям по радио.", "应用无线电带通滤波及战术载波背景杂音。", "Applies radio bandpass filter and subtle static to radio chat.")
+                    ToolTip = TTSManager.GetLoc("Добавляет эффект рации и динамические помехи, когда теряется сигнал.", "应用无线电滤波音效，并在信号衰减时产生动态杂音。", "Applies radio bandpass filter and dynamic static when signal degrades.")
                 };
                 radioBox.OnSelected = (tb) => { draftEnableRadioFilter = tb.Selected; return true; };
 
-                var muffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Глушить в скафандрах и под водой", "潜水服/全密闭头盔/水下发闷音效", "Muffle in Suits / Underwater"))
+                var forceRadioBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.075f), layout.RectTransform), TTSManager.GetLoc("Все голоса по рации (синхронно с текстом)", "所有语音通过无线电播放 (与聊天乱码同步)", "Play all voices over radio (synced with chat)"))
+                {
+                    Selected = draftForceRadioMode,
+                    ToolTip = TTSManager.GetLoc("Переводит все фразы и чат в радиорежим: при потере связи и голос, и текст в чате теряются одинаково.", "将所有语音和聊天切换到无线电模式：信号变差时，语音和聊天文字都会同步失真。", "Routes all speech through radio and syncs chat text garbling with radio signal loss.")
+                };
+                forceRadioBox.OnSelected = (tb) => { draftForceRadioMode = tb.Selected; return true; };
+
+                AddSlider(layout, TTSManager.GetLoc("ДАЛЬНОСТЬ РАЦИИ (СИНХР. ЧАТ + ГОЛОС)", "无线电有效距离 (同步文字与语音)", "RADIO RANGE LIMIT (SYNC CHAT + VOICE)"), draftRadioEffectiveRange, 0f, 8000f,
+                    v => { int r = ((int)(v / 100f)) * 100; return r <= 0 ? TTSManager.GetLoc("Авто (Игра)", "自动 (原版)", "Auto (Vanilla)") : r.ToString(); },
+                    v => draftRadioEffectiveRange = ((int)(v / 100f)) * 100,
+                    TTSManager.GetLoc("0 = стандартная дальность игры. Задайте значение (напр. 1500-3000), чтобы помехи голоса и текста в чате появлялись прямо внутри подлодки.", "0 = 原版距离。设置较小数值（如 1500-3000）可在潜艇内就体验到同步的语音与文字干扰。", "0 = Vanilla distance. Set lower (e.g. 1500-3000) to make both radio chat text and voice break up dynamically inside the sub."),
+                    heightFrac: 0.145f);
+
+                AddSlider(layout, TTSManager.GetLoc("СИЛА ПОМЕХ РАЦИИ (STATIC)", "无线电杂音强度 (STATIC)", "RADIO STATIC INTENSITY"), draftRadioStaticIntensity, 0f, 200f,
+                    v => ((int)v) + "%",
+                    v => draftRadioStaticIntensity = (int)v,
+                    TTSManager.GetLoc("Громкость и агрессивность помех, когда игра начинает ломать текст в чате (0% = тихо, 100% = стандарт, 200% = жёстко).", "仅在游戏聊天文字开始出现 '-' 乱码时生效的动态杂音倍率。", "Static/breakup intensity applied dynamically when in-game chat starts garbling (0% = off, 100% = standard, 200% = heavy)."),
+                    heightFrac: 0.145f);
+
+                var muffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.075f), layout.RectTransform), TTSManager.GetLoc("Глушить в скафандрах и под водой", "潜水服/全密闭头盔/水下发闷音效", "Muffle in Suits / Underwater"))
                 {
                     Selected = draftEnableSuitMuffle,
-                    ToolTip = TTSManager.GetLoc("Приглушает голос персонажа, если надет скафандр, закрытый шлем или он под водой.", "在水下、密闭潜水头盔内呈现发闷的真实音效。", "Realistically muffles speech inside closed helmets, suits, or underwater.")
+                    ToolTip = TTSManager.GetLoc("Приглушает локальный голос персонажа, если надет скафандр, закрытый шлем или он под водой (на рацию не действует).", "在水下或密闭潜水头盔内让本地语音发闷（不影响无线电）。", "Realistically muffles local speech inside closed helmets, suits, or underwater (does not affect radio).")
                 };
                 muffleBox.OnSelected = (tb) => { draftEnableSuitMuffle = tb.Selected; return true; };
 
-                var roomMuffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Глушить голос за стенами (другие отсеки)", "隔墙/跨舱室发闷音效", "Muffle Through Walls / Other Rooms"))
+                var roomMuffleBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.075f), layout.RectTransform), TTSManager.GetLoc("Глушить голос за стенами (другие отсеки)", "隔墙/跨舱室发闷音效", "Muffle Through Walls / Other Rooms"))
                 {
                     Selected = draftEnableRoomMuffle,
                     ToolTip = TTSManager.GetLoc("Приглушает локальный голос через стены и закрытые двери. Отключите, чтобы чётко слышать экипаж через переборки.", "当角色处于不同舱室且隔门关闭时发闷。关闭此项可隔墙清晰听见船员语音。", "Muffles local voices through walls and closed doors. Disable to clearly hear crew speaking from adjacent rooms.")
                 };
                 roomMuffleBox.OnSelected = (tb) => { draftEnableRoomMuffle = tb.Selected; return true; };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.28f), layout.RectTransform),
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.085f), layout.RectTransform),
                     TTSManager.GetLoc(
-                        "Информация:\nМод поддерживает водолазные шлемы и костюмы из сторонних модов (Barotraumatic, Tidebreakers и др.). Отключите эти пункты, если хотите чистый звук без эффектов.",
-                        "说明：\n本模组全面兼容各类潜水服模组。如果您需要无滤镜的原声清晰语音，可关闭以上两个开关。",
-                        "Information:\nFully compatible with modded armor and diving suits. If you prefer completely dry, clean voices without atmospheric processing, disable both options above."
+                        "Помехи работают в реальном времени: подойдите ближе — голос и связь сразу очистятся.",
+                        "杂音现已支持实时动态更新：靠近说话者时声音会立即变清晰。",
+                        "Static reacts in real time: move closer mid-sentence and the voice immediately clears up."
                     ),
                     textAlignment: Alignment.TopLeft, wrap: true)
                 {
                     TextColor = Color.LightSlateGray
+                };
+
+                var testRadioStaticBtn = new GUIButton(new RectTransform(new Vector2(1f, 0.085f), layout.RectTransform),
+                    TTSManager.GetLoc("> ТЕСТ ПОМЕХ РАЦИИ (ПОТЕРЯ СИГНАЛА)", "> 测试无线电失真杂音", "> TEST RADIO STATIC (SIGNAL LOSS)"), Alignment.Center, "GUIButton");
+                testRadioStaticBtn.TextColor = Color.Orange;
+                testRadioStaticBtn.OnClicked = (b, ud) =>
+                {
+                    string sampleText = TTSManager.GetLoc("Приём, реактор перегревается, прорываемся сквозь помехи!", "收到，反应堆过热，信号受到强烈干扰！", "Copy, reactor overheating, breaking up through heavy static!");
+                    TTSManager.PreviewRadio(sampleText, draftVoiceName, draftMySpeed, draftTTSEngine, 2800f, draftRadioStaticIntensity, 0.72f);
+                    return true;
                 };
             };
 
             // Tab 4: Server & Engine
             Action showServerTab = () =>
             {
+                TTSManager.DetectEnvironmentConflicts();
                 contentCard.ClearChildren();
-                var layout = new GUILayoutGroup(new RectTransform(new Vector2(0.95f, 0.95f), contentCard.RectTransform, Anchor.Center)) { RelativeSpacing = 0.025f };
+                var layout = new GUILayoutGroup(new RectTransform(new Vector2(0.95f, 0.96f), contentCard.RectTransform, Anchor.Center)) { RelativeSpacing = 0.012f };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.08f), layout.RectTransform), TTSManager.GetLoc("СЕРВЕР И ДВИЖОК", "服务器与引擎设置", "SERVER & ENGINE"), textAlignment: Alignment.CenterLeft)
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.06f), layout.RectTransform), TTSManager.GetLoc("СЕРВЕР И ДИАГНОСТИКА", "服务器与诊断日志", "SERVER & DIAGNOSTICS"), textAlignment: Alignment.CenterLeft)
                 {
                     TextColor = Color.White
                 };
 
-                var serverStartBtn = new GUIButton(new RectTransform(new Vector2(1f, 0.13f), layout.RectTransform), TTSManager.GetLoc("ЗАПУСТИТЬ ЛОКАЛЬНЫЙ СЕРВЕР", "启动本地TTS服务器", "START LOCAL SERVER"), Alignment.Center, "GUIButton");
+                var serverStartBtn = new GUIButton(new RectTransform(new Vector2(1f, 0.10f), layout.RectTransform), TTSManager.GetLoc("ЗАПУСТИТЬ ЛОКАЛЬНЫЙ СЕРВЕР", "启动本地TTS服务器", "START LOCAL SERVER"), Alignment.Center, "GUIButton");
                 serverStartBtn.TextColor = Color.LightGreen;
                 serverStartBtn.ToolTip = TTSManager.GetLoc("Запустить локальный сервер синтеза речи (start_server.bat). Откроется окно консоли.", "在当前计算机上启动本地TTS服务器（控制台窗口）。", "Launch local TTS speech server (start_server.bat) in a console window.");
                 serverStartBtn.OnClicked = (b, ud) =>
@@ -2740,12 +3714,12 @@ public static class TTSModMenu
                     return true;
                 };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.05f), layout.RectTransform), TTSManager.GetLoc("ДВИЖОК СИНТЕЗА:", "语音合成引擎：", "TTS ENGINE:"), textAlignment: Alignment.CenterLeft)
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), layout.RectTransform), TTSManager.GetLoc("ДВИЖОК СИНТЕЗА:", "语音合成引擎：", "TTS ENGINE:"), textAlignment: Alignment.CenterLeft)
                 {
                     TextColor = Color.LightGray
                 };
 
-                var engineDrop = new GUIDropDown(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), "");
+                var engineDrop = new GUIDropDown(new RectTransform(new Vector2(1f, 0.095f), layout.RectTransform), "");
                 engineDrop.AddItem(TTSManager.GetLoc("Piper (Реалистично, на CPU)", "Piper (逼真自然, CPU运算)", "Piper (Realistic, CPU-based)"), "piper");
                 engineDrop.AddItem(TTSManager.GetLoc("Silero (Быстро, классика)", "Silero (经典极速, 轻量)", "Silero (Fast & Classic)"), "silero");
                 engineDrop.SelectItem(draftTTSEngine);
@@ -2758,12 +3732,12 @@ public static class TTSModMenu
                     return true;
                 };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.05f), layout.RectTransform), TTSManager.GetLoc("ЧАСТОТА ДИСКРЕТИЗАЦИИ:", "采样率清晰度：", "SAMPLE RATE:"), textAlignment: Alignment.CenterLeft)
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), layout.RectTransform), TTSManager.GetLoc("ЧАСТОТА ДИСКРЕТИЗАЦИИ:", "采样率清晰度：", "SAMPLE RATE:"), textAlignment: Alignment.CenterLeft)
                 {
                     TextColor = Color.LightGray
                 };
 
-                var rateDrop = new GUIDropDown(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), "");
+                var rateDrop = new GUIDropDown(new RectTransform(new Vector2(1f, 0.095f), layout.RectTransform), "");
                 rateDrop.AddItem(TTSManager.GetLoc("24000 Hz (Оптимально)", "24000 Hz (推荐标准)", "24000 Hz (Optimal)"), 24000);
                 rateDrop.AddItem(TTSManager.GetLoc("48000 Hz (Высокое качество)", "48000 Hz (高清晰度)", "48000 Hz (High Quality)"), 48000);
                 rateDrop.AddItem(TTSManager.GetLoc("8000 Hz (Рация / Lo-Fi)", "8000 Hz (复古电台)", "8000 Hz (Radio / Lo-Fi)"), 8000);
@@ -2777,22 +3751,60 @@ public static class TTSModMenu
                     return true;
                 };
 
-                var pingBtn = new GUIButton(new RectTransform(new Vector2(1f, 0.12f), layout.RectTransform), TTSManager.GetLoc("Проверить статус сервера", "检测服务器状态", "Ping TTS Server"), Alignment.Center, "GUIButton");
+                var debugBox = new GUITickBox(new RectTransform(new Vector2(1f, 0.08f), layout.RectTransform), TTSManager.GetLoc("Подробное логирование (BaroVoices_TTS.log)", "启用详细调试日志 (BaroVoices_TTS.log)", "Verbose Debug Logging (BaroVoices_TTS.log)"))
+                {
+                    Selected = draftDebugLogging,
+                    ToolTip = TTSManager.GetLoc("Записывает подробную отладку каждого запроса в файл BaroVoices_TTS.log (ошибки и конфликты пишутся всегда).", "将每次语音请求的详细调试信息写入 BaroVoices_TTS.log（报错和冲突始终自动记录）。", "Logs detailed TTS diagnostics to BaroVoices_TTS.log (errors and conflicts are always recorded).")
+                };
+                debugBox.OnSelected = (tb) => { draftDebugLogging = tb.Selected; return true; };
+
+                var serverActionRow = new GUILayoutGroup(new RectTransform(new Vector2(1f, 0.095f), layout.RectTransform), isHorizontal: true) { RelativeSpacing = 0.02f };
+
+                var pingBtn = new GUIButton(new RectTransform(new Vector2(0.49f, 1f), serverActionRow.RectTransform), TTSManager.GetLoc("ПРОВЕРИТЬ СЕРВЕР", "检测服务器状态", "PING TTS SERVER"), Alignment.Center, "GUIButton");
                 pingBtn.OnClicked = (b, ud) =>
                 {
                     TTSManager.CheckServerStatusAsync();
                     return true;
                 };
 
-                new GUITextBlock(new RectTransform(new Vector2(1f, 0.22f), layout.RectTransform),
-                    TTSManager.GetLoc(
-                        "Защита от сбоев:\nЕсли Piper не может синтезировать фразу или недоступен, сервер автоматически синтезирует её через Silero и покажет уведомление в игре.",
-                        "容灾保护：\n若Piper出现异常或无法合成，系统将自动使用Silero兜底并在游戏内发出提示。",
-                        "Fail-safe protection:\nIf Piper encounters an error, the backend seamlessly synthesizes via Silero and displays an in-game notice."
-                    ),
-                    textAlignment: Alignment.TopLeft, wrap: true)
+                var openLogBtn = new GUIButton(new RectTransform(new Vector2(0.49f, 1f), serverActionRow.RectTransform), TTSManager.GetLoc("ОТКРЫТЬ ПАПКУ ЛОГОВ", "打开日志文件夹", "OPEN LOGS FOLDER"), Alignment.Center, "GUIButton");
+                openLogBtn.TextColor = Color.LightCyan;
+                openLogBtn.ToolTip = TTSManager.GetLoc("Открыть папку с файлом BaroVoices_TTS.log, чтобы отправить лог разработчику.", "打开包含 BaroVoices_TTS.log 的文件夹以便反馈排查问题。", "Open folder containing BaroVoices_TTS.log for bug reports.");
+                openLogBtn.OnClicked = (b, ud) =>
                 {
-                    TextColor = Color.LightSlateGray
+                    TTSManager.OpenLogsFolder();
+                    return true;
+                };
+
+                string diagText;
+                Color diagColor;
+                if (TTSManager.ActiveConflicts.Count > 0)
+                {
+                    diagColor = Color.Orange;
+                    diagText = string.Join("\n", TTSManager.ActiveConflicts);
+                }
+                else if (!TTSManager.IsServerRunning && !string.IsNullOrEmpty(TTSManager.ServerDiagnosticReason))
+                {
+                    diagColor = Color.LightSalmon;
+                    diagText = TTSManager.GetLoc(
+                        $"Статус сети: {TTSManager.ServerDiagnosticReason}\nЛог: {TTSManager.GetLogFilePath()}",
+                        $"连接诊断: {TTSManager.ServerDiagnosticReason}\n日志路径: {TTSManager.GetLogFilePath()}",
+                        $"Network diag: {TTSManager.ServerDiagnosticReason}\nLog: {TTSManager.GetLogFilePath()}"
+                    );
+                }
+                else
+                {
+                    diagColor = Color.LightSlateGray;
+                    diagText = TTSManager.GetLoc(
+                        $"Конфликтов не обнаружено. Ошибки и события пишутся в лог:\n{TTSManager.GetLogFilePath()}",
+                        $"未检测到模组或端口冲突。运行日志自动保存至：\n{TTSManager.GetLogFilePath()}",
+                        $"No conflicts detected. Events and errors are saved to:\n{TTSManager.GetLogFilePath()}"
+                    );
+                }
+
+                new GUITextBlock(new RectTransform(new Vector2(1f, 0.22f), layout.RectTransform), diagText, textAlignment: Alignment.TopLeft, wrap: true)
+                {
+                    TextColor = diagColor
                 };
             };
 
@@ -2974,6 +3986,10 @@ public static class TTSModMenu
                 draftEnableSuitMuffle = true;
                 draftEnableRoomMuffle = true;
                 draftEnableRadioFilter = true;
+                draftForceRadioMode = false;
+                draftRadioStaticIntensity = 100;
+                draftRadioEffectiveRange = 0;
+                draftDebugLogging = false;
                 draftTTSEngine = "silero";
                 draftSampleRate = 24000;
                 draftMySpeed = 0;
@@ -2996,6 +4012,10 @@ public static class TTSModMenu
                     TTSManager.EnableSuitMuffle = draftEnableSuitMuffle;
                     TTSManager.EnableRoomMuffle = draftEnableRoomMuffle;
                     TTSManager.EnableRadioFilter = draftEnableRadioFilter;
+                    TTSManager.ForceRadioMode = draftForceRadioMode;
+                    TTSManager.RadioStaticIntensity = draftRadioStaticIntensity;
+                    TTSManager.RadioEffectiveRange = draftRadioEffectiveRange;
+                    TTSManager.DebugLogging = draftDebugLogging;
                     TTSManager.TTSEngine = draftTTSEngine;
                     TTSManager.SampleRate = draftSampleRate;
                     TTSManager.VoiceName = draftVoiceName;

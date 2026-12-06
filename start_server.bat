@@ -34,6 +34,9 @@ set "MSG_VENV=Создание изолированной среды Python в "
 set "MSG_DL_GPU=Установка GPU PyTorch (CUDA)..."
 set "MSG_DL_CPU=Установка CPU PyTorch..."
 set "MSG_DONE=[TTS] Установка завершена! Запуск Сервера..."
+set "MSG_NO_WRITE=[ВНИМАНИЕ] Нет прав на запись в папку мода (Program Files / защита Windows). Использую папку профиля: "
+set "MSG_ERR_STEP=[ОШИБКА] Сбой на этапе установки! Подробности выше. Проверьте интернет/VPN и права записи."
+set "MSG_ERR_PORT=[ВНИМАНИЕ] Порт 5000 уже занят! Закройте старое окно сервера или мешающую программу."
 goto lang_done
 
 :lang_zh
@@ -60,6 +63,9 @@ set "MSG_VENV=正在创建隔离的 Python 环境于 "
 set "MSG_DL_GPU=正在安装 GPU PyTorch (CUDA)..."
 set "MSG_DL_CPU=正在安装 CPU PyTorch..."
 set "MSG_DONE=[TTS] 安装完成！正在启动服务器..."
+set "MSG_NO_WRITE=[警告] 模组目录无写入权限，已自动改用本地目录: "
+set "MSG_ERR_STEP=[错误] 安装步骤失败！请检查网络/VPN或磁盘写入权限。"
+set "MSG_ERR_PORT=[警告] 端口 5000 已被占用！请关闭旧的服务器窗口或冲突软件。"
 goto lang_done
 
 :lang_en
@@ -86,6 +92,9 @@ set "MSG_VENV=Creating isolated Python environment at "
 set "MSG_DL_GPU=Installing GPU PyTorch (CUDA)..."
 set "MSG_DL_CPU=Installing CPU PyTorch..."
 set "MSG_DONE=[TTS] Installation Complete! Starting Server..."
+set "MSG_NO_WRITE=[WARN] No write access to mod folder. Switching install path to: "
+set "MSG_ERR_STEP=[ERROR] Installation step failed! Check internet/VPN and folder permissions."
+set "MSG_ERR_PORT=[WARN] Port 5000 is already in use! Close any existing server window or conflicting app."
 goto lang_done
 
 :lang_done
@@ -119,15 +128,29 @@ echo ==============================================
 echo %MSG_STARTING%
 echo ==============================================
 set "PYTHONUTF8=1"
-set "PYTHON_EXE=python"
+set "PYTHON_EXE="
+set "SAVED_VENV="
 if exist "venv_path.txt" set /p SAVED_VENV=<venv_path.txt
 if defined SAVED_VENV set "SAVED_VENV=%SAVED_VENV:"=%"
 
 if defined SAVED_VENV (
     if exist "%SAVED_VENV%\Scripts\python.exe" set "PYTHON_EXE=%SAVED_VENV%\Scripts\python.exe"
-) else (
+)
+if not defined PYTHON_EXE (
     if exist ".venv\Scripts\python.exe" set "PYTHON_EXE=.venv\Scripts\python.exe"
 )
+if not defined PYTHON_EXE (
+    if exist "%LOCALAPPDATA%\BaroVoicesTTS\.venv\Scripts\python.exe" set "PYTHON_EXE=%LOCALAPPDATA%\BaroVoicesTTS\.venv\Scripts\python.exe"
+)
+if not defined PYTHON_EXE set "PYTHON_EXE=python"
+
+netstat -ano 2>nul | findstr ":5000 " | findstr "LISTENING" >nul 2>nul
+if %errorlevel% equ 0 (
+    echo.
+    echo %MSG_ERR_PORT%
+    echo.
+)
+
 "%PYTHON_EXE%" -c "import piper, requests, soundfile" 2>nul
 if %errorlevel% neq 0 (
     echo [TTS] Проверка пакетов: установка piper-tts, requests, soundfile...
@@ -154,14 +177,29 @@ echo ==============================================
 echo %MSG_PATH_1%
 echo %MSG_PATH_2%
 echo %MSG_PATH_3%
+set "custom_path="
 set /p custom_path="%MSG_PATH_PROMPT%"
+if defined custom_path set "custom_path=%custom_path:"=%"
 
-set "VENV_DIR=.venv"
-if not "%custom_path%"=="" (
-    if not exist "%custom_path%" mkdir "%custom_path%"
-    set "VENV_DIR=%custom_path%\.venv"
+if not defined custom_path goto path_default
+if "%custom_path%"=="" goto path_default
+if not exist "%custom_path%" mkdir "%custom_path%" 2>nul
+set "VENV_DIR=%custom_path%\.venv"
+goto path_ready
+
+:path_default
+set "VENV_DIR=%CD%\.venv"
+echo test > "%CD%\.write_probe.tmp" 2>nul
+if exist "%CD%\.write_probe.tmp" (
+    del "%CD%\.write_probe.tmp" >nul 2>nul
+) else (
+    set "VENV_DIR=%LOCALAPPDATA%\BaroVoicesTTS\.venv"
+    if not exist "%LOCALAPPDATA%\BaroVoicesTTS" mkdir "%LOCALAPPDATA%\BaroVoicesTTS" 2>nul
+    echo %MSG_NO_WRITE%%VENV_DIR%
 )
-echo %VENV_DIR%> venv_path.txt
+
+:path_ready
+echo %VENV_DIR%> venv_path.txt 2>nul
 
 echo.
 echo ==============================================
@@ -173,13 +211,16 @@ where uv >nul 2>nul
 if %errorlevel% neq 0 (
     echo %MSG_INSTALL_UV%
     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+    if %errorlevel% neq 0 goto setup_failed
 )
 
 echo %MSG_DL_PYTHON%
 uv python install 3.11
+if %errorlevel% neq 0 goto setup_failed
 
 echo %MSG_VENV%%VENV_DIR%...
 uv venv --python 3.11 "%VENV_DIR%"
+if %errorlevel% neq 0 goto setup_failed
 
 if "%inst_mode%"=="2" goto dl_gpu
 goto dl_cpu
@@ -187,15 +228,20 @@ goto dl_cpu
 :dl_gpu
 echo %MSG_DL_GPU%
 uv pip install --python "%VENV_DIR%" torch torchaudio --index-url https://download.pytorch.org/whl/cu118
+if %errorlevel% neq 0 goto setup_failed
 goto dl_done
 
 :dl_cpu
 echo %MSG_DL_CPU%
 uv pip install --python "%VENV_DIR%" torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+if %errorlevel% neq 0 goto setup_failed
 goto dl_done
 
 :dl_done
 uv pip install --python "%VENV_DIR%" soundfile flask omegaconf piper-tts requests g2pw unicode_rbnf sentence_stream "pypinyin>=0.50.0"
+if %errorlevel% neq 0 goto setup_failed
+
+if not exist "%VENV_DIR%\Scripts\python.exe" goto setup_failed
 
 echo.
 echo ==============================================
@@ -207,3 +253,10 @@ if "%inst_mode%"=="2" set "SETUP_DEVICE=gpu"
 "%VENV_DIR%\Scripts\python.exe" Server\silero_server.py %LANG% %SETUP_DEVICE%
 pause
 exit
+
+:setup_failed
+echo.
+echo %MSG_ERR_STEP%
+echo VENV_DIR=%VENV_DIR%
+pause
+exit /b 1

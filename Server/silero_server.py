@@ -14,6 +14,7 @@ import requests
 import wave
 import ssl
 import threading
+import datetime
 
 try:
     if hasattr(sys.stdout, 'reconfigure'):
@@ -22,6 +23,64 @@ try:
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 except Exception:
     pass
+
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+SERVER_LOG_PATH = os.path.join(SERVER_DIR, "server.log")
+_log_file_lock = threading.Lock()
+_log_fp = None
+try:
+    if os.path.exists(SERVER_LOG_PATH) and os.path.getsize(SERVER_LOG_PATH) > 1024 * 1024:
+        prev_log = os.path.join(SERVER_DIR, "server.prev.log")
+        if os.path.exists(prev_log):
+            os.remove(prev_log)
+        os.replace(SERVER_LOG_PATH, prev_log)
+    _log_fp = open(SERVER_LOG_PATH, "a", encoding="utf-8", buffering=1)
+    _log_fp.write(f"\n=== BaroVoices TTS Server started at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+except Exception:
+    _log_fp = None
+
+
+class _TeeTextIO:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self.encoding = getattr(wrapped, "encoding", "utf-8")
+
+    def write(self, data):
+        if not data:
+            return 0
+        try:
+            if self._wrapped is not None:
+                self._wrapped.write(data)
+        except Exception:
+            pass
+        if _log_fp is not None:
+            try:
+                with _log_file_lock:
+                    _log_fp.write(data)
+            except Exception:
+                pass
+        return len(data)
+
+    def flush(self):
+        try:
+            if self._wrapped is not None:
+                self._wrapped.flush()
+        except Exception:
+            pass
+        if _log_fp is not None:
+            try:
+                with _log_file_lock:
+                    _log_fp.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+if _log_fp is not None:
+    sys.stdout = _TeeTextIO(sys.stdout)
+    sys.stderr = _TeeTextIO(sys.stderr)
 
 try:
     import piper_phonemize
@@ -276,19 +335,23 @@ class RequestHandler(BaseHTTPRequestHandler):
         super().log_message(format, *args)
 
     def do_GET(self):
-        payload = json.dumps({"status": "ok"}).encode('utf-8')
+        payload = json.dumps({
+            "status": "ok",
+            "service": "BaroVoicesTTS",
+            "version": "1.2.7"
+        }).encode('utf-8')
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
-    def _generate_audio(self, text, speaker, req_sample_rate, boost, msg_type, distance, rate=0, engine='silero', radio_filter=True):
+    def _generate_audio(self, text, speaker, req_sample_rate, boost, msg_type, distance, rate=0, engine='silero', radio_filter=True, static_scale=1.0, audio_format='ogg'):
         inference_ctx = torch.inference_mode if hasattr(torch, 'inference_mode') else torch.no_grad
         with inference_ctx():
-            return self._generate_audio_impl(text, speaker, req_sample_rate, boost, msg_type, distance, rate, engine, radio_filter)
+            return self._generate_audio_impl(text, speaker, req_sample_rate, boost, msg_type, distance, rate, engine, radio_filter, static_scale, audio_format)
 
-    def _generate_audio_impl(self, text, speaker, req_sample_rate, boost, msg_type, distance, rate=0, engine='silero', radio_filter=True):
+    def _generate_audio_impl(self, text, speaker, req_sample_rate, boost, msg_type, distance, rate=0, engine='silero', radio_filter=True, static_scale=1.0, audio_format='ogg'):
         has_cyrillic = bool(re.search('[а-яА-ЯёЁ]', text))
         has_chinese = bool(re.search(r'[\u4e00-\u9fff]', text))
         
@@ -535,26 +598,84 @@ class RequestHandler(BaseHTTPRequestHandler):
             audio = audio * boost
             audio = torch.clamp(audio, -1.0, 1.0)
             
-        if msg_type == "Radio" and radio_filter:
+        if msg_type == "Radio" and radio_filter and audio_format != "wav":
+            dist_factor = min(max(distance - 300.0, 0.0) / 3700.0, 1.0)
+            degradation = min(1.0, (0.03 + (dist_factor ** 1.1) * 0.85) * static_scale) if static_scale > 0.0 else 0.0
+
             try:
                 audio_2d = audio.unsqueeze(0)
-                # 350Hz highpass cuts rumble, 5000Hz lowpass ensures crisp speech & clear consonants
-                audio_2d = F.highpass_biquad(audio_2d, req_sample_rate, 350.0)
-                audio_2d = F.lowpass_biquad(audio_2d, req_sample_rate, 5000.0)
-                
-                # Soft analog saturation for authentic walkie-talkie speaker warmth
-                audio_2d = torch.tanh(audio_2d * 1.25)
+                # Narrow radio bandwidth dynamically as signal degrades
+                hp_freq = min(350.0 + degradation * 550.0, req_sample_rate * 0.35)
+                lp_freq = min(max(4800.0 - degradation * 2800.0, 1400.0), req_sample_rate * 0.46)
+                if lp_freq <= hp_freq + 200.0:
+                    lp_freq = min(hp_freq + 300.0, req_sample_rate * 0.48)
+                audio_2d = F.highpass_biquad(audio_2d, req_sample_rate, hp_freq)
+                audio_2d = F.lowpass_biquad(audio_2d, req_sample_rate, lp_freq)
+
+                # Analog overdrive/saturation grows with interference
+                drive = 1.25 + (degradation * 4.2)
+                audio_2d = torch.tanh(audio_2d * drive)
                 audio = audio_2d.squeeze(0)
             except Exception as e:
                 print(f"Ошибка аудиофильтра рации: {e}" if is_ru else f"Radio filter error: {e}")
 
-            # Subtle tactical radio carrier static
-            base_noise = 0.015
-            dist_noise = min(max(distance - 1500.0, 0.0) / 4000.0, 1.0) * 0.04
-            noise_level = base_noise + dist_noise
-            
-            noise = torch.randn_like(audio) * noise_level
-            audio = audio + noise
+            n_samples = len(audio)
+            if static_scale > 0.0 and n_samples > 16:
+                try:
+                    # 1. Ragged signal dropouts (packet loss / broken transmission)
+                    chunk_len = max(1, int(req_sample_rate * 0.045))
+                    n_chunks = max(2, (n_samples + chunk_len - 1) // chunk_len)
+                    rand_vals = torch.rand(n_chunks, device=audio.device)
+                    drop_prob = max(0.0, (degradation - 0.05) * 0.78)
+                    chunk_gain = torch.where(
+                        rand_vals < drop_prob,
+                        torch.rand(n_chunks, device=audio.device) * 0.14 + 0.02,
+                        torch.ones(n_chunks, device=audio.device)
+                    )
+                    voice_env = torch.nn.functional.interpolate(
+                        chunk_gain.view(1, 1, -1), size=n_samples, mode='linear', align_corners=False
+                    ).view(-1)
+
+                    # 2. Sample-and-hold digital radio crunch at medium/high degradation
+                    if degradation > 0.30:
+                        step = 2 if degradation < 0.70 else 3
+                        crushed = audio[::step].repeat_interleave(step)[:n_samples]
+                        blend = min(0.75, (degradation - 0.30) * 1.1)
+                        audio = audio * (1.0 - blend) + crushed * blend
+
+                    # 3. Carrier AM flutter / interference wobble
+                    if degradation > 0.12:
+                        t = torch.arange(n_samples, device=audio.device, dtype=audio.dtype) / float(req_sample_rate)
+                        flutter_freq = 27.0 + 19.0 * degradation
+                        flutter = 1.0 - (degradation * 0.45) * (0.5 + 0.5 * torch.sin(2.0 * 3.14159265 * flutter_freq * t))
+                        audio = audio * flutter
+
+                    # Attenuate clean voice and apply dropout cuts
+                    voice_atten = max(0.28, 1.0 - (degradation * 0.65))
+                    audio = audio * voice_env * voice_atten
+
+                    # 4. Burst crackle & hiss that surges over signal dropouts
+                    white = torch.randn_like(audio)
+                    spiky = torch.sign(white) * (white.abs() ** max(1.0, 2.2 - degradation * 0.8))
+                    burst_chunks = max(2, n_samples // max(1, int(req_sample_rate * 0.025)))
+                    burst_rand = torch.rand(burst_chunks, device=audio.device)
+                    burst_gain = torch.where(
+                        burst_rand < (0.25 + degradation * 0.55),
+                        0.7 + torch.rand(burst_chunks, device=audio.device) * 1.1,
+                        torch.ones(burst_chunks, device=audio.device) * 0.25
+                    )
+                    burst_env = torch.nn.functional.interpolate(
+                        burst_gain.view(1, 1, -1), size=n_samples, mode='linear', align_corners=False
+                    ).view(-1)
+
+                    dropout_boost = 1.0 + (1.0 - voice_env) * (1.2 * degradation)
+                    noise_amp = 0.015 + (degradation ** 1.15) * 0.38
+                    static_noise = (white * 0.45 + spiky * 0.75) * burst_env * dropout_boost * noise_amp
+                    static_noise = F.highpass_biquad(static_noise.unsqueeze(0), req_sample_rate, 300.0).squeeze(0)
+                    audio = audio + static_noise
+                except Exception as e:
+                    print(f"Ошибка генерации помех рации: {e}" if is_ru else f"Radio static error: {e}")
+
             audio = torch.clamp(audio, -1.0, 1.0)
         rate = max(-15, min(15, rate))
         playback_rate = max(4000, int(req_sample_rate * (1.0 + (rate * 0.03))))
@@ -564,7 +685,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         
         buffer = io.BytesIO()
         audio_np = audio.detach().cpu().numpy()
-        sf.write(buffer, audio_np, playback_rate, format='OGG', subtype='VORBIS')
+        if audio_format == "wav":
+            sf.write(buffer, audio_np, playback_rate, format='WAV', subtype='PCM_16')
+        else:
+            sf.write(buffer, audio_np, playback_rate, format='OGG', subtype='VORBIS')
         buffer.seek(0)
         return buffer, fallback_triggered, fallback_reason, actual_engine
 
@@ -581,6 +705,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         rate = int(data.get('rate', 0))
         engine = data.get('engine', 'silero')
         radio_filter = bool(data.get('radio_filter', True))
+        static_scale = max(0.0, min(2.0, float(data.get('static_intensity', 100)) / 100.0))
+        audio_format = str(data.get('audio_format', 'ogg')).lower()
         
         req_sample_rate = int(data.get('sample_rate', 24000))
         if req_sample_rate not in [8000, 24000, 48000]:
@@ -596,12 +722,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             text += '.'
             
         try:
-            future = executor.submit(self._generate_audio, text, speaker, req_sample_rate, boost, msg_type, distance, rate, engine, radio_filter)
+            future = executor.submit(self._generate_audio, text, speaker, req_sample_rate, boost, msg_type, distance, rate, engine, radio_filter, static_scale, audio_format)
             buffer, fallback_triggered, fallback_reason, actual_engine = future.result()
             payload = buffer.read()
             
             self.send_response(200)
-            self.send_header('Content-type', 'audio/ogg')
+            self.send_header('Content-type', 'audio/wav' if audio_format == 'wav' else 'audio/ogg')
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('X-TTS-Engine', str(actual_engine))
             self.send_header('X-TTS-Fallback', 'true' if fallback_triggered else 'false')
@@ -618,7 +744,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 def run(server_class=ThreadingHTTPServer, handler_class=RequestHandler, port=5000):
     server_address = ('127.0.0.1', port)
-    httpd = server_class(server_address, handler_class)
+    try:
+        httpd = server_class(server_address, handler_class)
+    except OSError as e:
+        if is_ru:
+            print(f"[ОШИБКА ПОРТА] Не удалось запустить сервер на 127.0.0.1:{port} ({e}). Возможно, порт {port} занят другой программой или уже запущен второй сервер!")
+        else:
+            print(f"[PORT ERROR] Failed to bind 127.0.0.1:{port} ({e}). Another program or duplicate server instance may be using port {port}!")
+        raise
     print("Сервер запущен. Ожидание запросов..." if is_ru else f"Server started. Waiting for requests on port {port}...")
     httpd.serve_forever()
 
