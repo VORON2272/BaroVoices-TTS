@@ -338,7 +338,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         payload = json.dumps({
             "status": "ok",
             "service": "BaroVoicesTTS",
-            "version": "1.2.7"
+            "version": "1.2.8"
         }).encode('utf-8')
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')

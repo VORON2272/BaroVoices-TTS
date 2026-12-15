@@ -362,7 +362,7 @@ public static class TTSManager
     {
         private readonly short[] pcmSamples;
         private readonly double durationSeconds;
-        private readonly float[] floatBuf = new float[8820];
+        private int sampleCursor = 0;
 
         private readonly HighpassFilter radioHp;
         private readonly LowpassFilter radioLp;
@@ -390,7 +390,7 @@ public static class TTSManager
         public override double? DurationSeconds => durationSeconds;
 
         public DynamicVoiceSound(SoundManager owner, short[] samples, int sampleRate)
-            : base(owner, "BaroVoices_DynamicStream", stream: true, streamsReliably: true, xElement: null, getFullPath: false)
+            : base(owner, "BaroVoices_DynamicStream", stream: true, streamsReliably: false, xElement: null, getFullPath: false)
         {
             pcmSamples = samples ?? Array.Empty<short>();
             base.ALFormat = 4353; // AL_FORMAT_MONO16
@@ -418,14 +418,12 @@ public static class TTSManager
 
         public override int FillStreamBuffer(int samplePos, short[] buffer)
         {
-            if (buffer == null || buffer.Length == 0) return 0;
-            int startSample = samplePos / 2;
-            if (startSample >= pcmSamples.Length) return 0;
+            if (buffer == null || buffer.Length == 0 || sampleCursor >= pcmSamples.Length) return -1;
 
-            int remaining = pcmSamples.Length - startSample;
-            // Use 4410-sample (~91ms @ 48kHz) chunks until end so SoundChannel.UpdateStream (num3 * 2 < 8820) detects EOF cleanly at the true end.
-            int count = Math.Min(remaining, Math.Min(4410, buffer.Length));
-            if (count <= 0) return 0;
+            int remaining = pcmSamples.Length - sampleCursor;
+            int targetChunk = Math.Max(2400, Math.Min(4410, base.SampleRate / 12));
+            int count = Math.Min(remaining, Math.Min(targetChunk, buffer.Length));
+            if (count <= 0) return -1;
 
             float garble = LiveGarble;
             bool muffled = LiveMuffled;
@@ -438,7 +436,7 @@ public static class TTSManager
             float ampSum = 0f;
             for (int i = 0; i < count; i++)
             {
-                float s = pcmSamples[startSample + i] / 32767f;
+                float s = pcmSamples[sampleCursor + i] / 32767f;
 
                 if (useRadio)
                 {
@@ -512,17 +510,13 @@ public static class TTSManager
                 buffer[i] = (short)(s * 32767f);
                 ampSum = Math.Max(ampSum, Math.Abs(s));
             }
+            sampleCursor += count;
             CurrentAmplitude = ampSum;
             return count;
         }
 
         public override float GetAmplitudeAtPlaybackPos(int playbackPos)
         {
-            int idx = playbackPos / 2;
-            if (idx >= 0 && idx < pcmSamples.Length)
-            {
-                return Math.Abs(pcmSamples[idx]) / 32767f;
-            }
             return CurrentAmplitude;
         }
     }
@@ -2163,7 +2157,7 @@ public static class TTSManager
         CleanupTempAudioFiles();
         LoadSettings();
         LoadBotVoices();
-        WriteLog("EVENT", $"=== BaroVoices TTS v1.2.7 initialized | OS={Environment.OSVersion} | Lang={(IsRussianLanguage ? "ru" : (IsChineseLanguage ? "zh" : "en"))} | Debug={DebugLogging} ===");
+        WriteLog("EVENT", $"=== BaroVoices TTS v1.2.8 initialized | OS={Environment.OSVersion} | Lang={(IsRussianLanguage ? "ru" : (IsChineseLanguage ? "zh" : "en"))} | Debug={DebugLogging} ===");
         DetectEnvironmentConflicts();
     }
 
@@ -2861,7 +2855,7 @@ public static class TTSModMenu
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.7 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.8 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
