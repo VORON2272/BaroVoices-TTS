@@ -3,6 +3,23 @@ if SERVER then return end
 print("[TTS Mod] Initialized Client TTS script.")
 
 local CustomVoices = {}
+local lastSentCharId = 0
+local syncTimer = 0
+
+local function ClearSyncedVoice(charId)
+    if not charId or charId == 0 then return end
+    CustomVoices[charId] = nil
+
+    if Game.Client then
+        local msg = Networking.Start("TTS_VOICE_SYNC")
+        msg.WriteUInt16(charId)
+        msg.WriteInt16(0)
+        msg.WriteInt16(0)
+        msg.WriteString("")
+        msg.WriteString("")
+        Networking.Send(msg)
+    end
+end
 
 Networking.Receive("TTS_VOICE_SYNC", function(msg)
     local charId = msg.ReadUInt16()
@@ -10,23 +27,38 @@ Networking.Receive("TTS_VOICE_SYNC", function(msg)
     local speed = msg.ReadInt16()
     local voiceName = msg.ReadString()
     local engineName = msg.ReadString()
-    CustomVoices[charId] = {pitch = pitch, speed = speed, voice = voiceName, engine = engineName}
+    if not voiceName or voiceName == "" then
+        CustomVoices[charId] = nil
+    else
+        CustomVoices[charId] = {pitch = pitch, speed = speed, voice = voiceName, engine = engineName}
+    end
 end)
 
 _G.SendMyVoiceSettings = function(pitch, speed, voice, engine)
-    if not Character.Controlled then return end
-    -- Set locally too
-    CustomVoices[Character.Controlled.ID] = {pitch = pitch, speed = speed, voice = voice, engine = engine}
-    
-    if Game.Client then
-        local msg = Networking.Start("TTS_VOICE_SYNC")
-        msg.WriteUInt16(Character.Controlled.ID)
-        msg.WriteInt16(pitch)
-        msg.WriteInt16(speed)
-        msg.WriteString(voice)
-        msg.WriteString(engine)
-        Networking.Send(msg)
+    -- In Singleplayer, C# TTSManager.Speak resolves player and crew bot voices directly without CustomVoices overrides
+    if not Game.Client then
+        CustomVoices = {}
+        lastSentCharId = 0
+        return
     end
+    if not Character.Controlled then return end
+
+    local newCharId = Character.Controlled.ID
+    if lastSentCharId ~= 0 and lastSentCharId ~= newCharId then
+        ClearSyncedVoice(lastSentCharId)
+    end
+    lastSentCharId = newCharId
+
+    -- Set locally too
+    CustomVoices[newCharId] = {pitch = pitch, speed = speed, voice = voice, engine = engine}
+    
+    local msg = Networking.Start("TTS_VOICE_SYNC")
+    msg.WriteUInt16(newCharId)
+    msg.WriteInt16(pitch)
+    msg.WriteInt16(speed)
+    msg.WriteString(voice)
+    msg.WriteString(engine)
+    Networking.Send(msg)
 end
 
 local ttsManager = TTSManager
@@ -92,7 +124,10 @@ Hook.Patch("Barotrauma.ChatBox", "AddMessage", function(instance, ptable)
     local msgTypeStr = msgTypeMap[rawTypeStr] or rawTypeStr
     if msgTypeStr == "Server" or msgTypeStr == "MessageBox" or msgTypeStr == "Console" or msgTypeStr == "ServerMessageBox" or msgTypeStr == "ServerMessageBoxInGame" or msgTypeStr == "Error" or msgTypeStr == "Dead" or msgTypeStr == "ServerLog" or msgTypeStr == "BlockedBySpamFilter" then return end
     
-    if character and CustomVoices[character.ID] then
+    if character and character.IsBot then
+        CustomVoices[character.ID] = nil
+        ttsManager.Speak(character, text, msgTypeStr)
+    elseif character and CustomVoices[character.ID] then
         if ttsManager.SpeakWithCustom then
             ttsManager.SpeakWithCustom(character, text, CustomVoices[character.ID].voice or "baya", CustomVoices[character.ID].speed, msgTypeStr, CustomVoices[character.ID].engine or "")
         else
@@ -105,24 +140,21 @@ end, Hook.HookMethodType.After)
 
 print("[TTS Mod] Client TTS script loaded. SAPI Direct Playback enabled.")
 
-local lastSentCharId = 0
-local syncTimer = 0
-
 Hook.Add("think", "TTSModThink", function()
     if ttsManager and ttsManager.Update then
         ttsManager.Update()
     end
     
-    if Timer.GetTime() > syncTimer then
+    if Game.Client and Timer.GetTime() > syncTimer then
         syncTimer = Timer.GetTime() + 1.0
         if Character.Controlled then
             if Character.Controlled.ID ~= lastSentCharId then
-                lastSentCharId = Character.Controlled.ID
                 if ttsManager then
                     _G.SendMyVoiceSettings(ttsManager.MyPitch, ttsManager.MySpeed, ttsManager.VoiceName, ttsManager.TTSEngine)
                 end
             end
-        else
+        elseif lastSentCharId ~= 0 then
+            ClearSyncedVoice(lastSentCharId)
             lastSentCharId = 0
         end
     end

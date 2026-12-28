@@ -1997,11 +1997,24 @@ public static class TTSManager
 
         string voice = Settings.VoiceName;
         if (string.IsNullOrEmpty(voice)) voice = "baya";
+        string playerEngine = "";
+        int pFinalRate = Settings.BaseRate;
         
         if (character != null && character == Character.Controlled)
         {
-            voice = Settings.VoiceName;
-            if (string.IsNullOrEmpty(voice)) voice = "baya";
+            if (GameMain.IsSingleplayer && BotVoices.TryGetValue(charName, out var spAssign) && spAssign != null)
+            {
+                voice = string.IsNullOrEmpty(spAssign.VoiceId) ? "aidar" : spAssign.VoiceId;
+                playerEngine = string.IsNullOrEmpty(spAssign.Engine) ? "silero" : spAssign.Engine;
+                pFinalRate = Settings.BaseRate + spAssign.Speed;
+            }
+            else
+            {
+                voice = Settings.VoiceName;
+                if (string.IsNullOrEmpty(voice)) voice = "baya";
+                playerEngine = Settings.TTSEngine;
+                pFinalRate = Settings.BaseRate + Settings.MySpeed;
+            }
         }
         else if (Settings.EnableUniqueVoices)
         {
@@ -2039,7 +2052,6 @@ public static class TTSManager
             return;
         }
 
-        int pFinalRate = Settings.BaseRate;
         int pFinalVolume = Settings.GlobalVolume;
         int pFinalBoost = Settings.VolumeBoost;
         string pFinalMsgType = msgType;
@@ -2047,7 +2059,7 @@ public static class TTSManager
         ParseEmotions(text, ref pFinalBoost);
         CheckCharacterState(character, ref pFinalRate, ref pFinalBoost, ref pFinalMsgType);
 
-        SendTTSRequest(character, text, voice, pFinalRate, pFinalVolume, pFinalMsgType, distance, pFinalBoost);
+        SendTTSRequest(character, text, voice, pFinalRate, pFinalVolume, pFinalMsgType, distance, pFinalBoost, playerEngine);
     }
 
     public static void SpeakWithCustom(Character character, string text, string customVoice, int customRate, string msgType = "Default", string customEngine = "")
@@ -2058,6 +2070,11 @@ public static class TTSManager
         if (text.StartsWith("[BaroVoices", StringComparison.OrdinalIgnoreCase) || text.StartsWith("[TTS", StringComparison.OrdinalIgnoreCase)) return;
         if (msgType == "Server" || msgType == "MessageBox" || msgType == "Console" || msgType == "ServerMessageBox" || msgType == "ServerMessageBoxInGame" || msgType == "Error" || msgType == "Dead" || msgType == "ServerLog" || msgType == "BlockedBySpamFilter") return;
         if (character.IsBot && !Settings.EnableBotTTS) return;
+        if (character.IsBot)
+        {
+            Speak(character, text, msgType);
+            return;
+        }
         if (Settings.ForceRadioMode && msgType != "Preview") msgType = "Radio";
         text = ResolveRawChatText(character, text);
         if (text.IndexOf('-') >= 0 && !HasLetterOrDigit(text)) return;
@@ -2157,7 +2174,7 @@ public static class TTSManager
         CleanupTempAudioFiles();
         LoadSettings();
         LoadBotVoices();
-        WriteLog("EVENT", $"=== BaroVoices TTS v1.2.8 initialized | OS={Environment.OSVersion} | Lang={(IsRussianLanguage ? "ru" : (IsChineseLanguage ? "zh" : "en"))} | Debug={DebugLogging} ===");
+        WriteLog("EVENT", $"=== BaroVoices TTS v1.2.9 initialized | OS={Environment.OSVersion} | Lang={(IsRussianLanguage ? "ru" : (IsChineseLanguage ? "zh" : "en"))} | Debug={DebugLogging} ===");
         DetectEnvironmentConflicts();
     }
 
@@ -2855,7 +2872,7 @@ public static class TTSModMenu
             }
             catch { }
 
-            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.8 • by VORON", textAlignment: Alignment.Center)
+            var authorLabel = new GUITextBlock(new RectTransform(new Vector2(1f, 0.04f), leftCol.RectTransform), "BaroVoices TTS v1.2.9 • by VORON", textAlignment: Alignment.Center)
             {
                 TextColor = Color.Gold
             };
@@ -3392,7 +3409,6 @@ public static class TTSModMenu
                                 Engine = "silero",
                                 Speed = 0
                             };
-                            TTSManager.BotVoices[botName] = assign;
                         }
 
                         var botRow = new GUIFrame(new RectTransform(new Vector2(1f, 0.20f), botListBox.Content.RectTransform), style: "InnerFrame");
